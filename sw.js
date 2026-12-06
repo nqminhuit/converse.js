@@ -1,7 +1,9 @@
+// Bump CACHE_NAME when the app shell changes.
 const CACHE_PREFIX = 'converse-pwa-';
-const CACHE_NAME = `${CACHE_PREFIX}v1`;
+const CACHE_NAME = `${CACHE_PREFIX}v2`;
 const APP_SHELL = [
     'skin.html',
+    'pwa.js',
     'manifest.json',
     'dist/converse.css',
     'dist/converse.js',
