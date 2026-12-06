@@ -5,7 +5,7 @@
 
 $skin-list-width: 300px;
 $skin-list-width-medium: 240px;
-$skin-touch-target: 40px;
+$skin-touch-target: 44px;
 // App shells laid out as list + chat panes (singleton shows one chat only).
 $skin-paned-app: 'converse-app-chat.converse-embedded, converse-app-chat.converse-fullscreen:not(.converse-singleton)';
 
@@ -233,6 +233,30 @@ $skin-paned-app: 'converse-app-chat.converse-embedded, converse-app-chat.convers
 
             .brand-heading .converse-svg-logo {
                 height: 1.5rem;
+            }
+        }
+    }
+
+    @media (pointer: coarse) {
+        #{$skin-paned-app} {
+            button.chatbox-btn,
+            .chatbox-btn .btn--standalone,
+            .chat-toolbar button,
+            .chat-toolbar .btn,
+            converse-dropdown > .dropdown-toggle,
+            .send-button {
+                min-width: $skin-touch-target;
+                min-height: $skin-touch-target;
+                justify-content: center;
+            }
+
+            .list-item {
+                min-height: $skin-touch-target;
+                align-items: center;
+            }
+
+            .dropdown-item {
+                min-height: $skin-touch-target;
             }
         }
     }
