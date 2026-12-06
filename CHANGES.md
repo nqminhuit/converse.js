@@ -117,6 +117,7 @@
 - `strophe.js` is bumped to 6.0.0 and `@converse/log` to 0.1.0
 
 ### Fork changes
+- Add PWA install, offline shell, and phone touch polish.
 
 - Markdown is rendered for incoming direct messages from Stacea, including tables and code
   blocks; other conversations and messages with styling disabled keep the existing rendering

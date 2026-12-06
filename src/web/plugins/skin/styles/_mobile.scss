@@ -1,0 +1,40 @@
+body.converse-fullscreen {
+    overscroll-behavior-y: none;
+    text-size-adjust: 100%;
+    -webkit-text-size-adjust: 100%;
+}
+
+@include skin {
+    converse-chat-content,
+    .chat-content__messages {
+        overscroll-behavior: contain;
+    }
+}
+
+@media (pointer: coarse) {
+    @include skin {
+        --skin-font-size: 16px;
+
+        button,
+        [role='button'],
+        a,
+        .btn,
+        .dropdown-item,
+        .list-item {
+            touch-action: manipulation;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .chatbox .bottom-panel form.chat-message-form .chat-rich .chat-textarea.chat-rich__editable {
+            min-height: $skin-touch-target;
+        }
+    }
+}
+
+@media (display-mode: standalone) {
+    @include skin {
+        #controlbox .flyout.box-flyout {
+            padding-bottom: env(safe-area-inset-bottom);
+        }
+    }
+}

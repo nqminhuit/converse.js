@@ -4,7 +4,14 @@
         <title>Converse (skin)</title>
         <meta charset="utf-8" />
         <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+        <meta name="theme-color" content="#397491" />
+        <meta name="mobile-web-app-capable" content="yes" />
+        <meta name="apple-mobile-web-app-capable" content="yes" />
+        <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+        <meta name="apple-mobile-web-app-title" content="Converse" />
+        <link rel="icon" type="image/png" sizes="192x192" href="dist/images/logo/conversejs-filled-192.png" />
+        <link rel="apple-touch-icon" sizes="180x180" href="dist/images/logo/conversejs-apple-touch-icon.png" />
         <meta name="description" content="Converse XMPP/Jabber Chat" />
         <meta name="author" content="JC Brand" />
         <meta name="keywords" content="xmpp chat webchat converse.js" />
@@ -14,7 +21,7 @@
         <script type="module" src="dist/converse.js"></script>
     </head>
 
-    <body class="reset" style="background-color: var(--global-background-color)">
+    <body class="reset" style="background-color: var(--pwa-background, #f5f6f8)">
         <script type="module">
             converse.plugins.add('converse-debug', {
                 initialize() {
@@ -45,5 +52,6 @@
                 // connection_options: { worker: '/dist/shared-connection-worker.js' }
             });
         </script>
+        <script type="module" src="./pwa.js"></script>
     </body>
 </html>
