@@ -1,0 +1,30 @@
+// The frame and close button come from composer-panel.scss. This is only what
+// the reply says about itself.
+converse-reply-preview {
+    display: block;
+
+    .reply-preview__content {
+        min-width: 0;
+        overflow: hidden;
+    }
+
+    .reply-preview__sender {
+        display: block;
+        font-weight: bold;
+        font-size: 0.9em;
+        color: var(--link-color);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .reply-preview__text {
+        display: block;
+        font-size: 0.85em;
+        color: var(--foreground-color);
+        opacity: 0.8;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}

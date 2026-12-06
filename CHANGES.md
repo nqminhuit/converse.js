@@ -2,87 +2,154 @@
 
 ## 15.0.0 (Unreleased)
 
-- Markdown is rendered for incoming direct messages from Stacea, including tables and code blocks;
-  other conversations and messages with styling disabled keep the existing rendering behavior.
-- chore(chatview): Removed the dead `BaseChatView.scrollDown()`. Nothing called it since
-  scrolling moved into `ChatContent`, whose own `scrollDown()` is the replacement.
-- fix(chatview): `/clear` now stays cleared. It only ever emptied the local cache, and a reload
-  then asked the server's archive for the newest page with no `start` date, which handed the
-  pre-clear history straight back. A user-initiated clear is now remembered on the conversation
-  and used as the archive cutoff, and a cleared room whose service has no MAM is joined with
-  `maxstanzas="0"` so it can't re-send its own history. Note this filters the archive
-  client-side: the messages are still stored server-side. Clears driven by
-  `clear_messages_on_reconnection` or `muc_clear_messages_on_leave` are unaffected and still
-  only give you a clean slate.
-- #194: Full support for XEP-0115: Entity capabilities.
-- #1247: Register Converse as the browser's handler for `xmpp:` links.
-- #1509: You can now chat with a bare-host JID.
+### Breaking changes
+
+- `converse.js` on npm no longer includes the source of `@converse/headless`
+- Import headless from `@converse/headless`, not `converse.js/src/headless`
+- Types ship as one `.d.ts` per package; the `types/*` subpaths are gone
+- Unused exports and some default exports are removed from `converse.js/src/*`
+- The unused `errors.UserFacingError` class is removed
+- `credentials_url` and `beforeFetchLoginCredentials` are removed
+- `api.user.login()` takes `{ automatic: true }` instead of a boolean
+- `chat.sendMessage()` rejects with an error whose `code` gives the reason
+- `api.modal.remove()` takes only the modal's name, not a modal instance
+- The `time_format` setting is removed; message times are shown as relative
+- `converse-location-button` and the toolbar's `show_*_button` props are gone
+- The `callButtonClicked` event is removed along with the generic call button
+- `routeToChat` and `routeToRoom` are removed; link to chats with `xmpp:` URIs
+- Stream Management state moved from `_converse.session` to the connection
+- Resource binding is skipped on stream resumption; listen to `streamResumed`
+- Modals no longer fire `*.bs.modal` events; listen to `converse:modal:*`
+- Modals close on `data-converse-dismiss`, no longer on `data-bs-dismiss`
+
+### Features
+
+- #194: Full support for XEP-0115 Entity Capabilities
+- #1247: Register Converse as the browser's handler for `xmpp:` links
+- #1509: Chat with a bare-host JID
+- #3615: XEP-0277 Microblogging and XEP-0472 Social Feeds
+- #3949: Pin bookmarked conversations to the top (XEP-0469)
+- #3978: XEP-0202 Entity Time
+- #4201: Shareable links to contacts and groupchats, with a landing page
+- Full XEP-0172 User Nickname support
+- New `@converse/daemon` and `@converse/cli` packages for terminals and agents
+- `converse rooms create` and `rooms config` set up a groupchat from a spec file
+- The daemon never creates a groupchat on a join, nor with the server's defaults
+- 1:1 audio calls over Jingle (XEP-0167, XEP-0353 and XEP-0215)
+- Record and send voice messages with the opt-in `converse-voice-messages`
+- Search groupchats with XEP-0433; suggestions show their participant counts
+- One attachment button replaces the file upload and location buttons
+- The `fileupload` key of `visible_toolbar_buttons` hides file upload
+- A failed encrypted send can be retried or discarded, instead of an alert
+- Cached data of a remembered session can be accessed while offline
+- Messages, edits and retractions made while offline are sent once online
+- While offline, the UI shows it and marks messages as not sent yet
+- On trusted devices, a dropped session stays shown and keeps retrying
+- Reconnection attempts back off, from 3 seconds up to a minute
+- `retry_initial_connection` retries when the server is unreachable at startup
+- Logging in with the browser's stored password can be turned off
+- Plugins can vouch for resuming a session through `unattendedLogin`
+- `enable_url_routing` enables back/forward navigation and deep links
+- Invitation links from other clients open the chat in Converse
+- Opening a groupchat from a link asks for confirmation first
+- Ask before following a link out of a message (`confirm_external_links`)
+- Modals that show an XMPP address have a button to copy it
+- New hooks for plugins: `getComposerPanels` and `getAttachmentMenuItems`
+- New `api.connection.remembered()`, `api.connection.retry()`
+- New `api.notifications.isNotable()` and `api.promises.renew()`
+- New `MUC.onCreated()`, called when our join created the groupchat, to override
+- New `api.rooms.config`, `exists`, `destroy` and `api.rooms.affiliations.grant`
+- `api.send` returns whether it sent; `api.settings.extend` can deep-merge
+- `muc_ping_interval` checks that silent groupchats still have us (XEP-0410)
+- A restarted daemon resumes its stream, if the server still holds it
+
+### Fixes
+
+- #1440: Converse no longer clashes with Bootstrap on the hosting page
+- #4132: The emoji picker no longer crashes when emoji.json can't be loaded
+- Credentials that a plugin supplies log in to the account they name
+- `api.send` and `api.sendIQ` refuse to send before login has finished
+- Reconnecting no longer gives up when a retry fails before login
+- A failed connection is retried over the other transport, if configured
+- `connected`, not `reconnected`, fires when the first connection is a retry
+- A groupchat that has dropped us is rejoined, also when it says so only later
+- No password reset tab for logins without a password, such as anonymous
+- An open dialog no longer stays on screen after logging out
+- Logging out on a trusted device kept the chats open
+- With IndexedDB, all pending changes are written on page leave or logout
+- Clearing the cache could empty the roster on the next login
+- With URL routing, the address bar shows the open chat again after login
+- The info button in the "Query for Groupchats" modal works again
+- The "Add groupchat" modal lacked an address field for some configurations
+- Moderating an edited groupchat message retracts all its versions
+- Corrections fetched again from the archive are no longer shown twice
+- Groupchat participants were listed twice before their occupant id was known
+- A groupchat message got the real JID of whoever later took the sender's nick
+- The "Offline" filter in the participants list matches again
+- The contacts and participants filters fit on one line
+- Replying in a 1:1 chat showed the reply preview twice
+- The chat header shows the contact's status message again, and legibly
+- The profile modal's status icons are colored again
+- A `loadEmojis` listener that throws no longer blocks sending messages
+- Notify of a 1:1 message in a hidden chat while the tab is visible
+- Desktop notifications for XEP-0316 MEP notifications work again
+- No mention or MEP notification while the groupchat is visible
+- No notification sound for an OMEMO message that couldn't be decrypted
+- With `fetch_url_headers`, extensionless image URLs render again
+- Fewer vCard fetches on session resumption and on groupchat presences
+- A rejected write to browser extension storage now fires an `error` event
+- A daemon that lost a simultaneous start no longer takes over later
+- A daemon refused by a members-only groupchat says why, not that it timed out
+- `api.rooms.get` creates groupchats with the chatboxes registry's MUC class
+- `auto_configure` refuses room settings the server lacks, rather than drop them
+- Five documented configuration defaults, such as `theme`, are corrected
+- Rejoining a groupchat no longer lists the same occupant twice
+
+### Other changes
+
+- The `converse-push` plugin (XEP-0357) is now part of `@converse/headless`
+- XEP-0198 Stream Management is now handled by Strophe.js
+- The source is exported as `converse.js/src/*`, for projects that bundle it
+- `dist/converse.js` can be bundled; serve `dist/chunkjs/` and libomemo with it
+- `localforage-webextensionstorage-driver` is no longer a dependency
+- Modals are native dialogs; the back gesture closes them on mobile
+- Menus are native popovers, so scrolling panes no longer clip them
+- `strophe.js` is bumped to 6.0.0 and `@converse/log` to 0.1.0
+
+### Fork changes
+
+- Markdown is rendered for incoming direct messages from Stacea, including tables and code
+  blocks; other conversations and messages with styling disabled keep the existing rendering
+  behavior.
+- A button appears in the bottom-right corner of the message area when you scroll up, taking
+  you back to the latest message. It shows the number of unread messages while there are any,
+  and works in 1:1 chats, MUCs, MUC occupants and headline chats.
+- Scrolling to the latest message works again. `scrollDown` scrolled the `converse-chat-content`
+  host, which cannot scroll because its only child fills it, so every programmatic jump to the
+  end was a no-op. The scroll now targets the message area, which also snaps the virtualized
+  window to the newest messages first.
+- The scroll handler's debounce now actually debounces.
+- Sending a message, image or file now scrolls down to it, including once a file upload
+  finishes; a failed upload shows its error where you are instead.
+- `/clear` now stays cleared: a user-initiated clear is remembered on the conversation and used
+  as the archive cutoff, so a reload no longer refetches the pre-clear history. The messages
+  are still stored server-side.
+- Removed the dead `BaseChatView.scrollDown()`.
+
+## 14.0.1 (2026-10-17)
+
 - #3560: Emoji shortnames are now matched case-sensitively
-- #3615: Add support for XEP-0277 Microblogging and XEP-0472 Social Feeds
-- #3978: Add support for XEP-0202 Entity Time.
-- Full XEP-0172 User Nickname support.
-- fix(chatview): Scrolling to the latest message again. `scrollDown` scrolled the
-  `converse-chat-content` host, which cannot scroll because its only child fills it, so every
-  programmatic jump to the end was a no-op: sending a message while scrolled up didn't move you,
-  and the "▼ You have unread messages" bar only hid itself. The scroll now targets the message
-  area, which also snaps the virtualized window to the newest messages first.
-- fix(chatview): The scroll handler's debounce never debounced, since it tested one timer variable
-  and cleared another, leaking a timer per scroll event.
-- fix(chatview): Sending a message now scrolls down to it again. The "scrolled" flag was cleared by
-  `handleUnreadMessage`, which only runs for newly created messages, but the server's echo of our own
-  message updates the message we had just created instead of arriving as a new one, so it never got
-  there. The composer clears the flag itself now, which also means a send prunes history according to
-  `pruning_behavior` (as any other scroll to the end does). Commands that add nothing to the
-  conversation, such as `/clear`, leave your reading position alone.
-- fix(chatview): Sending an image or file now scrolls down to it as well. The composer clears
-  the "scrolled" flag when you send a message, but a file has to be uploaded before it becomes a
-  message, so there was nothing to scroll to at the time. The flag is now cleared once the upload
-  finishes, and only then: a failed upload shows its error where you are instead. Note that the
-  jump happens on completion, not when you paste or drop the file.
-- feat(chatview): A button appears in the bottom-right corner of the message area when you scroll
-  up, taking you back to the latest message. It shows the number of unread messages while there
-  are any, and works in 1:1 chats, MUCs, MUC occupants and headline chats.
-- fix(chatview): The contact's name and status message in a chat header were painted the same
-  colour as the header itself.
-- fix(chatview): Show the contact's status message in the chat header again. It was read off the
-  chat, while the presence handler keeps it on the contact, so it never rendered.
-- fix(omemo): Match the SCE affixes of an OMEMO:2 message by namespace instead of by `xmlns`
-  attribute. Chromium 153 no longer keeps the redundant namespace declaration on `<from/>` and
-  `<to/>`, which stopped MUC messages from decrypting and silently skipped the `<from/>` check.
-- fix(reactions): A reaction fetched from the message archive no longer moves the message it
-  reacts to after later messages.
-- fix(vcard): Don't eagerly refetch cached vcards when a session resumes.
-- fix(vcard): Don't fetch a MUC's own vCard in response to an occupant presence.
-- refactor(smacks): XEP-0198 Stream Management is now implemented natively by Strophe.js (see its
-  `enableStreamManagement` connection option). The `converse-smacks` plugin is reduced to mapping
-  the existing `enable_smacks` and `smacks_max_unacked_stanzas` settings onto that option, and two
-  events: the existing `streamResumptionFailed` and the new `streamResumed`.
-- feat(toolbar): Allow hiding the file upload button via the `fileupload` key of `visible_toolbar_buttons`
-- feat(settings): `api.settings.extend` accepts a `deep_merge` option so an object setting fills in
-  defaults instead of being replaced wholesale.
-- Optional browser back/forward and deep links via URL routing, gated behind the new `enable_url_routing` setting
-- chore(types): Switch TypeScript `moduleResolution` to `bundler`; `@converse/headless` now exposes its
-  type declarations via a `./types/*` export instead of consumer-side `paths` mappings.
-- feat(notifications) Prepend `assets_path` to logo path.
-
-### Breaking changes:
-
-The `time_format` setting has been removed. Message times are now shown relative to the present
-instead of as a configurable clock.
-
-Stream Management state is no longer kept in `_converse.session`. Query the connection instead
-(e.g. `api.connection.get().isStreamManagementEnabled()`, `.hasResumed()`, `.sm.state`).
-
-Resource binding (and the `beforeResourceBinding` event) is now skipped when a stream
-is resumed via XEP-0198. Plugins that use `beforeResourceBinding` to register stanza handlers
-must also listen to the new `streamResumed` event, which fires while `<resumed/>` is processed,
-before the server's replay of queued stanzas is handled.
+- feat(notifications): Prepend `assets_path` to the notification logo path
+- fix(omemo): Decrypt OMEMO:2 groupchat messages in Chromium 153 again
+- fix(reactions): A reaction from the archive no longer moves its message
+- fix(types): Generated type definitions resolve for TypeScript consumers
 
 ## 14.0.0 (2026-06-26)
 
 - feat(version): Add XEP-0092 Software Version support and show the server's software version in the profile modal
 - fix(omemo): Detect omemo:2-only contacts as OMEMO-capable
 - refactor: Drop deprecated Karma test runner and Jasmine testing library and use Vitest instead.
+- feat: Add custom element with support for animated WebP images
 
 ## 14.0.0-beta.4 (2026-06-22)
 

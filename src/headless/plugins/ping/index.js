@@ -13,15 +13,12 @@ import { addVisibilityListener } from '../../utils/environment.js';
 
 const { Strophe } = converse.env;
 
-
-Strophe.addNamespace('PING', "urn:xmpp:ping");
-
+Strophe.addNamespace('PING', 'urn:xmpp:ping');
 
 converse.plugins.add('converse-ping', {
-
-    initialize () {
+    initialize() {
         api.settings.extend({
-            ping_interval: 60 //in seconds
+            ping_interval: 60, //in seconds
         });
 
         Object.assign(api, ping_api);
@@ -29,7 +26,8 @@ converse.plugins.add('converse-ping', {
         api.listen.on('connected', registerHandlers);
         api.listen.on('reconnected', registerHandlers);
         api.listen.on('disconnected', unregisterIntervalHandler);
+        api.listen.on('checkConnection', () => api.ping());
 
         addVisibilityListener(onWindowStateChanged);
-    }
+    },
 });

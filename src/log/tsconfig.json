@@ -19,13 +19,19 @@
 
     "rootDir": "./",
     "outDir": "./types/",
-    "baseUrl": "./",
+    "paths": {
+      "*": ["./*"]
+    },
 
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
 
     "strict": false,
     "noImplicitAny": false,
+    "strictFunctionTypes": true,
+    "strictBindCallApply": true,
+    "noImplicitThis": true,
+    "useUnknownInCatchVariables": true,
 
     "skipLibCheck": true,
 

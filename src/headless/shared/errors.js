@@ -1,13 +1,18 @@
 export class MethodNotImplementedError extends Error {}
 
-export class UserFacingError extends Error {
+/**
+ * An error with a stable `code`. Clients map the code to their own text, so the
+ * message is a developer aid only and nothing shows it to users.
+ */
+export class CodedError extends Error {
     /**
+     * @param {string} code
      * @param {string} message
      */
-    constructor (message) {
+    constructor(code, message) {
         super(message);
-        this.name = 'UserFacingError';
-        this.user_facing = true;
+        this.name = 'CodedError';
+        this.code = code;
     }
 }
 
@@ -16,7 +21,7 @@ export class IQError extends Error {
      * @param {string} message
      * @param {Element} iq
      */
-    constructor (message, iq) {
+    constructor(message, iq) {
         super(message);
         this.name = 'IQError';
         this.iq = iq;
@@ -47,14 +52,19 @@ export class StanzaError extends Error {
     /**
      * @param {ErrorName|'unknown'} name
      * @param {Element} e - The <error> element from a stanza
-     * @param {Object} extra - Extra properties from plugin parsers
+     * @param {Record<string, any>} [extra] - Extra properties from plugin parsers
      */
     constructor(name, e, extra) {
-        super(e.querySelector('text')?.textContent ?? '');
-        /** @type {ErrorName} */
-        this.name = name
+        super(name);
+        /** @type {ErrorName|'unknown'} */
+        this.name = name;
         /** @type {string} */
         this.message = name;
+        /**
+         * What the sender said about the error, in its own words, if anything.
+         * @type {string|null}
+         */
+        this.text = e.querySelector('text')?.textContent ?? null;
         /** @type {ErrorType} */
         this.type = /** @type {ErrorType} */ (e.getAttribute('type'));
         /** @type {Element} */

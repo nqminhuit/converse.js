@@ -29,7 +29,8 @@ class RosterContact extends ModelWithVCard(ColorAwareModel(Model)) {
     async setup(attrs) {
         this.lazy_load_vcard = true;
 
-        await this.setPresence();
+        // Set before waiting for presences, which may only come once
+        // connected, so that it can't undo what changed in the meantime.
         const { jid } = attrs;
         this.set({
             ...attrs,
@@ -38,6 +39,7 @@ class RosterContact extends ModelWithVCard(ColorAwareModel(Model)) {
                 user_id: Strophe.getNodeFromJid(jid),
             },
         });
+        await this.setPresence();
         /**
          * When a contact's presence status has changed.
          * The presence status is either `online`, `offline`, `dnd`, `away` or `xa`.
@@ -68,6 +70,15 @@ class RosterContact extends ModelWithVCard(ColorAwareModel(Model)) {
         return this.presence?.getStatus() || 'offline';
     }
 
+    /**
+     * Whether this contact receives our presence, i.e. a subscription of
+     * 'from' or 'both' (RFC 6121 § 3).
+     * @returns {boolean}
+     */
+    seesOurPresence() {
+        return ['from', 'both'].includes(this.get('subscription'));
+    }
+
     async openChat() {
         return await api.chats.open(this.get('jid'), {}, true);
     }
@@ -77,7 +88,7 @@ class RosterContact extends ModelWithVCard(ColorAwareModel(Model)) {
      * @returns {string}
      */
     getDisplayName(options) {
-        return this.get('nickname') || this.vcard?.getDisplayName() || (options?.no_jid ? null : this.get('jid'));
+        return this.get('nickname') || this.vcard?.getName() || (options?.no_jid ? null : this.get('jid'));
     }
 
     /**
@@ -163,7 +174,7 @@ class RosterContact extends ModelWithVCard(ColorAwareModel(Model)) {
             // See: https://datatracker.ietf.org/doc/html/rfc6121#section-3.3.1
             api.send(stx`<presence type="unsubscribe" to="${this.get('jid')}" xmlns="jabber:client"></presence>`);
         }
-        if (unauthorize && ['from', 'both'].includes(subscription)) {
+        if (unauthorize && this.seesOurPresence()) {
             // See: https://datatracker.ietf.org/doc/html/rfc6121#section-3.2.1
             this.unauthorize();
         }
@@ -175,7 +186,7 @@ class RosterContact extends ModelWithVCard(ColorAwareModel(Model)) {
         } catch (e) {
             if (u.isElement(e)) {
                 // Return if it's only an error stanza
-                return e;
+                return /** @type {Element} */ (e);
             }
             throw e;
         }

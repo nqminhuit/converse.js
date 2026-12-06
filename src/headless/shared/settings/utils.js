@@ -1,7 +1,8 @@
 import isEqual from 'lodash-es/isEqual.js';
 import pick from 'lodash-es/pick.js';
 import { EventEmitter } from '@converse/skeletor';
-import { DEFAULT_SETTINGS } from './constants.js';
+import log from '@converse/log';
+import { DEFAULT_SETTINGS, REMOVED_SETTINGS } from './constants.js';
 import { normalizeSettings } from './schema.js';
 import { merge } from '../../utils/object.js';
 
@@ -48,6 +49,10 @@ export function getAppSettings() {
 export function initAppSettings(settings) {
     init_settings = settings;
 
+    for (const [name, replacement] of Object.entries(REMOVED_SETTINGS)) {
+        if (settings?.[name] !== undefined) log.warn(`The ${name} setting has been removed. ${replacement}`);
+    }
+
     app_settings = new AppSettings();
 
     // Allow only whitelisted settings to be overwritten via converse.initialize
@@ -70,7 +75,7 @@ export function getAppSetting(key) {
 }
 
 /**
- * @param {Object} settings - New settings (or new defaults for existing settings).
+ * @param {Record<string, any>} settings - New settings (or new defaults for existing settings).
  * @param {Object} [options]
  * @param {string[]} [options.deep_merge] - Keys whose user-provided object value
  *  should be deep-merged onto the default instead of replacing it wholesale. The
@@ -122,7 +127,7 @@ export function unregisterListener(name, func) {
  * @param {string} [val] The value, if the previous parameter is a key
  */
 export function updateAppSettings(key, val) {
-    if (key == null) return this; // eslint-disable-line no-eq-null
+    if (key == null) return; // eslint-disable-line no-eq-null
 
     let attrs;
     if (key instanceof Object) {

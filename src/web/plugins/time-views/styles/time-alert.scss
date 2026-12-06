@@ -1,0 +1,17 @@
+// The frame and close button come from composer-panel.scss. This is only what
+// the warning says about itself.
+converse-entity-time-alert {
+    display: block;
+
+    .entity-time-alert__message {
+        display: block;
+        font-size: 0.85em;
+        color: var(--foreground-color);
+        // A long display name would otherwise wrap the bar onto a second and
+        // third line, which in overlayed mode is a real bite out of the
+        // message list. The whole sentence is on the bar's title.
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}

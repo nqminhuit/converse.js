@@ -1,14 +1,27 @@
-import { Builder } from 'strophe.js';
-import { Collection, Model } from '@converse/skeletor';
+import { Builder, Strophe } from 'strophe.js';
+import { Collection, FetchOrCreateOptions, Model } from '@converse/skeletor';
 import { getOpenPromise } from '@converse/openpromise';
+import type { DebouncedFunc } from 'lodash-es';
 import BaseMessage from './message';
+import VCard from '../plugins/vcard/vcard';
+import RosterContact from '../plugins/roster/contact';
+import Profile from '../plugins/status/profile';
+import { MUCMessageAttributes } from '../plugins/muc/types';
+import { ANONYMOUS_RESET, SESSION_ENDED } from './constants.js';
+
+// Why the session was cleared, as passed to listeners of the `clearSession` event.
+export type ClearSessionReason = typeof SESSION_ENDED | typeof ANONYMOUS_RESET;
 
 export type MessageAndStanza = {
     message: BaseMessage; // The message object from which the stanza is created and which gets persisted to storage.
     stanza: Builder; // The stanza that will be sent out, as a Strophe.Builder object.
 };
 
-export type ReplaceableOpenPromise = ReturnType<typeof getOpenPromise> & {
+// A promise that can be resolved or rejected from outside. `T` is what it
+// resolves to, so `OpenPromise` (of `void`) is resolved without a value.
+export type OpenPromise<T = void> = ReturnType<typeof getOpenPromise<T>>;
+
+export type ReplaceableOpenPromise = OpenPromise<any> & {
     replace?: boolean;
 };
 
@@ -38,19 +51,126 @@ export type RSMQueryOptions = {
     max?: number; // The maximum number of items to return.
 };
 
-export type RSMResult = {
-    count?: string;
-    first?: string;
-    last?: string;
-};
-
 // Types for mixins.
 // -----------------
 
 // Represents the class that will be extended via a mixin.
-type Constructor<T = {}> = new (...args: any[]) => T;
+export type Constructor<T = object> = new (...args: any[]) => T;
 
 export type ModelExtender = Constructor<Model>;
+
+// Each mixin declares the members it adds in an interface and returns
+// `T & Constructor<Interface>`, so that the generated declarations name these
+// types instead of inlining the whole base class. Member types mirror what the
+// compiler infers from the mixin bodies.
+
+// Added by ColorAwareModel.
+export interface ColorAware {
+    setColor(): Promise<void>;
+    getIdentifier(): string;
+    getColor(): Promise<string>;
+    getAvatarStyle(append_style?: string): Promise<string>;
+}
+
+// Added by ModelWithVCard.
+export interface VCardAware {
+    _vcard: VCard | null;
+    lazy_load_vcard: boolean;
+    readonly vcard: VCard | null;
+    getVCard(): Promise<VCard | null>;
+}
+
+// Added by ModelWithContact.
+export interface ContactAware {
+    contact: RosterContact | Profile | null;
+    rosterContactAdded: OpenPromise;
+    onClosedChanged: () => Promise<void>;
+    updateContactUnreadCounter(): void;
+    setModelContact(jid: string, options?: { create?: boolean }): Promise<void>;
+}
+
+// Added by ModelWithMessages.
+export interface MessagesAware {
+    disable_mam: boolean;
+    notifications: Model;
+    ui: Model;
+    messages: any;
+    msg_chain: any;
+    chat_state_timeout: number;
+    debouncedPruneHistory: DebouncedFunc<() => void>;
+    initNotifications(): void;
+    initUI(): void;
+    getDisplayName(): string;
+    canPostMessages(): boolean;
+    createMessage(
+        attrs: MessageAttributes | ErrorMessageAttributes | InfoMessageAttributes,
+        options?: FetchOrCreateOptions,
+    ): Promise<any>;
+    getMessagesCacheKey(): string;
+    getMessagesCollection(): any;
+    getNotificationsText(): any;
+    initMessages(): void;
+    fetchMessages(): any;
+    afterMessagesFetched(): void;
+    onMessage(attrs_or_error: MessageAttributes | Error): Promise<void>;
+    getUpdatedMessageAttributes(message: BaseMessage, attrs: MessageAttributes): Promise<object>;
+    updateMessage(message: BaseMessage, attrs: MessageAttributes): Promise<void>;
+    getCorrectedMessage(attrs: MessageAttributes | MUCMessageAttributes): BaseMessage | undefined;
+    handleCorrection(attrs: MessageAttributes | MUCMessageAttributes): Promise<BaseMessage | void>;
+    handleOriginalOfCorrection(attrs: MessageAttributes | MUCMessageAttributes): BaseMessage | undefined;
+    queueMessage(attrs: MessageAttributes): any;
+    getOutgoingMessageAttributes(attrs?: MessageAttributes): Promise<MessageAttributes>;
+    getReferencedMessage(reply_to_id: string): BaseMessage | undefined;
+    takeReplyAttributes(attrs?: MessageAttributes): Pick<MessageAttributes, 'reply_to_id' | 'reply_to'>;
+    addReplyFallback(attrs: MessageAttributes): MessageAttributes;
+    sendMessage(attrs?: any, options?: { replying_to?: BaseMessage; correcting?: BaseMessage }): Promise<BaseMessage>;
+    canSendPendingMessages(): boolean;
+    sendPendingMessages(): Promise<void>;
+    discardIfUnsent(message: BaseMessage): boolean;
+    retractOwnMessage(message: BaseMessage): void;
+    sendPendingRetraction(message: BaseMessage): Promise<void>;
+    sendFiles(files: File[] | FileList): Promise<BaseMessage[]>;
+    setEditable(attrs: any, send_time: string): void;
+    setChatState(state: string, options?: object): any;
+    onMessageAdded(message: BaseMessage): void;
+    onMessageUploadChanged(message: BaseMessage): Promise<void>;
+    onMessageCorrecting(message: BaseMessage): void;
+    onScrolledChanged(): void;
+    pruneHistoryWhenScrolledDown(): void;
+    shouldShowErrorMessage(attrs: MessageAttributes): Promise<boolean>;
+    clearMessages(options?: { keep_pending?: boolean }): Promise<void>;
+    editEarlierMessage(): void;
+    editLaterMessage(): any;
+    isChatMessage(message: BaseMessage): boolean;
+    getOldestMessage(): BaseMessage;
+    getMostRecentMessage(): BaseMessage;
+    getMessageReferencedByError(attrs: object): any;
+    findDanglingRetraction(attrs: object): BaseMessage | null;
+    getDuplicateMessage(attrs: object): Promise<BaseMessage | undefined>;
+    isCorrectionOf(attrs: object, message: BaseMessage): boolean;
+    getOriginIdQueryAttrs(attrs: object): { origin_id: any; from: any };
+    getStanzaIdQueryAttrs(attrs: object): object[];
+    getMessageBodyQueryAttrs(attrs: object): { from: any; msgid: any };
+    sendMarkerForMessage(msg: BaseMessage, type?: MessageMarkerType, force?: boolean): Promise<void>;
+    handleUnreadMessage(message: BaseMessage): void;
+    getErrorAttributesForMessage(message: BaseMessage, attrs: MessageAttributes): Promise<any>;
+    handleErrorMessageStanza(stanza: Element): Promise<void>;
+    incrementUnreadMsgsCounter(message: BaseMessage): void;
+    clearUnreadMsgCounter(): void;
+    handleRetraction(attrs: MessageAttributes): Promise<boolean>;
+    handleReceipt(attrs: MessageAttributes): boolean;
+    createMessageStanza(message: BaseMessage): Promise<any>;
+    pruneHistory(): void;
+    isScrolledUp(): any;
+    isHidden(): boolean;
+}
+
+// strophe.js exports the `Strophe` object but not its classes, so the
+// declaration emitter can't name `Strophe.Connection` when a class extends it.
+// Casting the base class to this alias gives it a type that can be named.
+export type StropheConnectionConstructor = new (
+    ...args: ConstructorParameters<typeof Strophe.Connection>
+) => InstanceType<typeof Strophe.Connection>;
 
 type EncryptionPayloadAttrs = {
     key?: string;
@@ -191,6 +311,7 @@ export type ErrorMessageAttributes = ErrorOrInfoMessageAttributes & {
     chat_state?: boolean;
     retry_event_id?: string;
     type: 'error';
+    upload?: 'failure'; // Set when the error stands in for a file which couldn't be uploaded
 };
 
 export type InfoMessageAttributes = ErrorOrInfoMessageAttributes & {
@@ -208,6 +329,7 @@ export type MessageErrorAttributes = {
     error_condition: string; // The defined error condition
     error_text: string; // The error text received from the server
     error_type: string; // The type of error received from the server
+    error_message?: string; // Why the message couldn't be processed here, such as a failure to decrypt it
 };
 
 export type MessageStanzaTypes = 'chat' | 'normal' | 'headline' | 'groupchat' | 'error';
@@ -253,9 +375,14 @@ export type MessageAttributes = EncryptionAttrs &
         fallback: Record<string, { start: number; end: number } | null>; // XEP-0428 fallback map keyed by feature namespace; ranged ({start,end}) for XEP-0461 replies, null for whole-body fallbacks (e.g. XEP-0444 reactions)
         retracted: string; // An ISO8601 string recording the time that the message was retracted
         retracted_id: string; // The `id` attribute of a XEP-424 <retracted> element
+        retraction_pending?: boolean; // Our retraction was made without a session, and is sent once there is one
+        send_status?: 'failed' | 'pending'; // Unset once sent. `failed` waits for the user to resend or discard it, `pending` was written without a session and is sent once there is one
+        send_error_code?: string; // Why a `failed` message couldn't be sent
         sender: 'me' | 'them'; // Whether the message was sent by the current user or someone else
         spoiler_hint: string; //  The XEP-0382 spoiler hint
         stanza_id: string; // The XEP-0359 Stanza ID. Note: the key is actually `stanza_id ${by_jid}` and there can be multiple.
+        correction_stanza_ids?: Record<string, string[]>; // The XEP-0359 Stanza IDs of the message's XEP-0308 corrections, keyed by the assigning JID
+        mam_gap?: { before?: string; start?: string } | null; // The history right before the message, back to start (or without limit), not yet fetched from the archive. Paged from before, by default the message's archive id
         subject: string; // The <subject> element value
         thread: string; // The <thread> element value
         time: string; // The time (in ISO8601 format), either given by the XEP-0203 <delay> element, or of receipt.
@@ -311,6 +438,13 @@ export type StorageKeys = {
 
 // Common chatbox types
 export type ChatBoxOrMUC = import('../plugins/chat/model.js').default | import('../plugins/muc/muc.js').default;
+
+// The data of the `message` event for a one-on-one chat or a headlines feed
+export type MessageEventData = {
+    stanza: Element;
+    attrs: MessageAttributes;
+    chatbox?: import('../plugins/chat/model.js').default | import('../plugins/headlines/feed.js').default; // Absent for a bodyless message to an unopened chat
+};
 
 export type BaseMessageAttributes = ModelAttributes &
     Omit<MessageAttributes, 'type'> & {

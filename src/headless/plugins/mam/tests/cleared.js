@@ -3,7 +3,7 @@ import converse from '../../../dist/converse-headless.js';
 
 const { stx, u, sizzle, dayjs, Strophe } = converse.env;
 
-describe("MAM queries for a conversation whose cache is empty", function () {
+describe('MAM queries for a conversation whose cache is empty', function () {
     /**
      * Opens a 1:1 chat, waits for the server's MAM support to be known, optionally
      * marks the conversation as cleared, and returns the next MAM query the client
@@ -26,11 +26,11 @@ describe("MAM queries for a conversation whose cache is empty", function () {
 
         // Spy only now, so that opening the chat doesn't itself produce the query
         // we're interested in.
-        let sent_stanza, IQ_id;
+        let sent_stanza;
         const sendIQ = _converse.api.connection.get().sendIQ;
         spyOn(_converse.api.connection.get(), 'sendIQ').and.callFake(function (iq, callback, errback) {
             sent_stanza = iq;
-            IQ_id = sendIQ.bind(this)(iq, callback, errback);
+            sendIQ.bind(this)(iq, callback, errback);
         });
 
         chat.afterMessagesFetched();
@@ -39,7 +39,7 @@ describe("MAM queries for a conversation whose cache is empty", function () {
     }
 
     it(
-        "asks the archive only for messages from after the conversation was cleared",
+        'asks the archive only for messages from after the conversation was cleared',
         mock.initConverse(converse, ['chatBoxesInitialized'], {}, async function (_converse) {
             await mock.waitForRoster(_converse, 'current', 2);
             const cleared_at = '2024-05-06T10:11:12.000Z';

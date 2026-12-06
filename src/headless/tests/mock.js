@@ -187,7 +187,7 @@ export async function waitUntilBookmarksReturned(
     ],
     node = 'urn:xmpp:bookmarks:1',
 ) {
-    const { u, sizzle, stx, Strophe } = _converse.env;
+    const { u, sizzle, stx, Stanza, Strophe } = _converse.env;
     await waitUntilDiscoConfirmed(_converse, _converse.bare_jid, [{ 'category': 'pubsub', 'type': 'pep' }], features);
     const IQ_stanzas = _converse.api.connection.get().IQ_stanzas;
     const sent_stanza = await u.waitUntil(() =>
@@ -223,15 +223,20 @@ export async function waitUntilBookmarksReturned(
                 id="${sent_stanza.getAttribute('id')}"
                 xmlns="jabber:client">
             <pubsub xmlns="${Strophe.NS.PUBSUB}">
-                <items node="urn:xmpp:bookmarks:1">
+                <items node="${Strophe.NS.BOOKMARKS2}">
                 ${bookmarks.map(
                     (b) => stx`
                     <item id="${b.jid}">
-                        <conference xmlns="urn:xmpp:bookmarks:1"
+                        <conference xmlns="${Strophe.NS.BOOKMARKS2}"
                                     name="${b.name}"
                                     autojoin="${b.autojoin ?? false}">
                             ${b.nick ? stx`<nick>${b.nick}</nick>` : ''}
                             ${b.password ? stx`<password>${b.password}</password>` : ''}
+                            ${
+                                b.extensions?.length
+                                    ? stx`<extensions>${b.extensions.map((e) => Stanza.fromString(e))}</extensions>`
+                                    : ''
+                            }
                         </conference>
                     </item>`,
                 )};
@@ -459,7 +464,7 @@ export async function openAndEnterMUC(
 
     await room_creation_promise;
     const model = _converse.chatboxes.get(muc_jid);
-    await u.waitUntil(() => model.session.get('connection_status') === converse.ROOMSTATUS.ENTERED);
+    await u.waitUntil(() => model.session.get('connection_status') === window.converse.ROOMSTATUS.ENTERED);
 
     const affs = api.settings.get('muc_fetch_members');
     const all_affiliations = Array.isArray(affs) ? affs : affs ? ['member', 'admin', 'owner'] : [];
@@ -561,6 +566,8 @@ function clearStores() {
     [localStorage, sessionStorage].forEach((s) =>
         Object.keys(s).forEach((k) => k.match(/^converse-test-/) && s.removeItem(k)),
     );
+    // A test mustn't resume the session that an earlier one left behind.
+    localStorage.removeItem('conversejs-session-jid');
     const cache_key = `converse.room-bookmarksromeo@montague.lit`;
     window.sessionStorage.removeItem(cache_key + 'fetched');
 }
@@ -578,6 +585,9 @@ export function createRequest(_converse, stanza) {
 }
 
 async function _initConverse(converse, settings) {
+    // Writes to IndexedDB are batched, and land up to 50ms later. What the
+    // previous test left in a batch mustn't land in the stores cleared here.
+    await _converse?.storage.persistent?.debouncedSetItems?.flush();
     clearStores();
     await clearIndexedDB();
 

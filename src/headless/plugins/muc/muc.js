@@ -20,6 +20,7 @@ import {
     ACTION_INFO_CODES,
     NEW_NICK_CODES,
     DISCONNECT_CODES,
+    MEMBER_AFFILIATIONS,
 } from './constants.js';
 import {
     ACTIVE,
@@ -31,16 +32,16 @@ import {
     PAUSED,
     PRES_SHOW_VALUES,
 } from '../../shared/constants.js';
-import { Strophe, Stanza, $build } from 'strophe.js';
+import { Strophe, Stanza } from 'strophe.js';
 import { TimeoutError, ItemNotFoundError, StanzaError } from '../../shared/errors.js';
 import { computeAffiliationsDelta, setAffiliations, getAffiliationList } from './affiliations/utils.js';
 import { initStorage, createStore } from '../../utils/storage.js';
-import { isArchived, parseErrorStanza } from '../../shared/parsers.js';
+import { getErrorCondition, getStanzaIDsByJID, isArchived, parseErrorStanza } from '../../shared/parsers.js';
 import { getUniqueId } from '../../utils/index.js';
 import { safeSave } from '../../utils/init.js';
 import { isUniView } from '../../utils/session.js';
 import { parseMUCMessage, parseMUCPresence } from './parsers.js';
-import { sendMarker } from '../../shared/actions.js';
+import { sendMarker, sendPing } from '../../shared/actions.js';
 import ChatBoxBase from '../../shared/chatbox.js';
 import ColorAwareModel from '../../shared/color.js';
 import ModelWithMessages from '../../shared/model-with-messages.js';
@@ -56,6 +57,9 @@ const DISCO_INFO_TIMEOUT_ON_JOIN = 30000;
  * Represents a groupchat conversation.
  */
 class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))) {
+    /** When we last heard from the MUC, or sent it our join presence. */
+    #heard_at = 0;
+
     /**
      * @typedef {import('../../shared/message.js').default} BaseMessage
      * @typedef {import('./message.js').default} MUCMessage
@@ -67,14 +71,13 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * @typedef {import('../../shared/types').ErrorMessageAttributes} ErrorMessageAttributes
      * @typedef {import('./types').MUCMessageAttributes} MUCMessageAttributes
      * @typedef {import('./types').MUCPresenceAttributes} MUCPresenceAttributes
-     * @typedef {module:shared.converse.UserMessage} UserMessage
+     * @typedef {Record<string, Record<string, string>>} MUCLabels
      * @typedef {import('strophe.js').Builder} Builder
      * @typedef {import('../../shared/errors').StanzaParseError} StanzaParseError
      */
     defaults() {
         /** @type {import('./types').DefaultMUCAttributes} */
         return {
-            bookmarked: false,
             chat_state: undefined,
             closed: false,
             has_activity: false, // XEP-437
@@ -112,11 +115,11 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         });
         if (this.get('closed')) return;
 
+        /** @type {import('lodash-es').DebouncedFunc<() => Promise<void>>} */
         this.debouncedRejoin = debounce(this.rejoin, 250);
 
         this.initOccupants();
         this.initDiscoModels(); // sendChatState depends on this.features
-        this.registerHandlers();
 
         this.on('change:chat_state', this.sendChatState, this);
         this.on('change:hidden', this.onHiddenChange, this);
@@ -131,9 +134,13 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         this.listenTo(this.occupants, 'change:affiliation', this.createAffiliationChangeMessage);
         this.listenTo(this.occupants, 'change:role', this.createRoleChangeMessage);
 
-        const restored = await this.restoreFromCache();
-        if (!restored) {
-            await this.join();
+        if (api.connection.authenticated()) {
+            await this.enter();
+        } else {
+            await this.loadOffline();
+            // The connection may have come up while loading, before this MUC
+            // was in the chatboxes for enterOfflineRooms() to find.
+            if (api.connection.authenticated()) await this.#enterIfOffline();
         }
 
         /**
@@ -150,6 +157,22 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     /**
+     * Whether the MUC was loaded from the cache while offline, after we had
+     * been in it. It can then be used as it was, until it's entered again.
+     * @returns {boolean}
+     */
+    isEnteredOffline() {
+        return this.session?.get('connection_status') === ROOMSTATUS.OFFLINE && !!this.session.get('was_entered');
+    }
+
+    /**
+     * A MUC only takes messages from its occupants, so it has to be entered again first.
+     */
+    canSendPendingMessages() {
+        return super.canSendPendingMessages() && this.isEntered();
+    }
+
+    /**
      * Checks whether this MUC qualifies for subscribing to XEP-0437 Room Activity Indicators (RAI)
      * @returns {Boolean}
      */
@@ -158,21 +181,77 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     /**
+     * Restores the MUC from the cache if we're still in it, subscribes to
+     * Room Activity Indicators if it's hidden, and otherwise joins it.
+     * @param {boolean} [was_entered] - Whether we were in the MUC.
+     * @returns {Promise<void>}
+     */
+    async enter(was_entered = this.isEntered()) {
+        // Registered now, on the connection that's used, since a reset of
+        // the connection while offline drops them.
+        this.registerHandlers();
+        const restored = await this.restoreFromCache(was_entered);
+        if (!restored) await this.join();
+    }
+
+    /**
+     * Loads the MUC's cached messages and occupants while there's no
+     * connection. It's entered once the connection comes up.
+     * @returns {Promise<void>}
+     */
+    async loadOffline() {
+        const status = this.session.get('connection_status');
+        // Whether we were in the MUC, so that it's restored rather than joined
+        // if the server still has us in it, for example after stream resumption.
+        const was_entered =
+            status === ROOMSTATUS.ENTERED || (status === ROOMSTATUS.OFFLINE && !!this.session.get('was_entered'));
+        this.session.save({ connection_status: ROOMSTATUS.OFFLINE, was_entered });
+        await this.fetchOccupants().catch(/** @param {Error} e */ (e) => log.error(e));
+        await this.fetchMessages().catch(/** @param {Error} e */ (e) => log.error(e));
+    }
+
+    /**
+     * Enters the MUC now that the connection has come up, if it was loaded
+     * while there was none.
+     * @returns {Promise<void>}
+     */
+    async enterIfOffline() {
+        await this.initialized;
+        return this.#enterIfOffline();
+    }
+
+    async #enterIfOffline() {
+        // A closed MUC has no session.
+        if (this.session?.get('connection_status') !== ROOMSTATUS.OFFLINE) return;
+        // Our presence in the MUC is built from our status.
+        await api.waitUntil('statusInitialized');
+        if (this.session.get('connection_status') !== ROOMSTATUS.OFFLINE) return;
+
+        const was_entered = !!this.session.get('was_entered');
+        this.session.save('was_entered', false);
+        await this.enter(was_entered);
+    }
+
+    /**
      * Checks whether we're still joined and if so, restores the MUC state from cache.
+     * @param {boolean} [was_entered] - Whether we were in the MUC, and might still be.
      * @returns {Promise<boolean>} Returns `true` if we're still joined, otherwise returns `false`.
      */
-    async restoreFromCache() {
-        if (this.isEntered()) {
+    async restoreFromCache(was_entered = this.isEntered()) {
+        if (was_entered) {
             await this.fetchOccupants().catch(/** @param {Error} e */ (e) => log.error(e));
 
             if (this.isRAICandidate()) {
                 this.session.save('connection_status', ROOMSTATUS.DISCONNECTED);
                 this.enableRAI();
                 return true;
-            } else if (await this.isJoined()) {
+            } else if (await this.isJoined(was_entered)) {
                 await new Promise((r) => this.config.fetch({ 'success': r, 'error': r }));
                 await new Promise((r) => this.features.fetch({ 'success': r, 'error': r }));
                 await this.fetchMessages().catch(/** @param {Error} e */ (e) => log.error(e));
+                // Only now that the server has confirmed it, so that a MUC
+                // loaded while offline is shown as entered.
+                this.session.save('connection_status', ROOMSTATUS.ENTERED);
                 return true;
             }
         }
@@ -196,11 +275,19 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             log.info(`MUC ${this.get('jid')} join() early return: isEntered=true`);
             return;
         }
+        if (!api.connection.authenticated()) {
+            // The stream may be open, but nothing's sent before logging in.
+            log.info(`MUC ${this.get('jid')} join() early return: not logged in`);
+            return;
+        }
         log.info(`MUC ${this.get('jid')} join() called, setting status to CONNECTING`);
         // Set this early, so we don't rejoin in onHiddenChange.
         // Reset `mam_initialized` too: we're entering afresh, so the post-entry
         // history fetch hasn't happened yet (see MUCSession defaults).
-        this.session.save({ connection_status: ROOMSTATUS.CONNECTING, mam_initialized: false });
+        // Clear `was_entered`, so that it isn't carried over to a later reconnection.
+        this.session.save({ connection_status: ROOMSTATUS.CONNECTING, mam_initialized: false, was_entered: false });
+        // So that a join still looking the MUC up isn't taken for an unanswered one.
+        this.#heard_at = Date.now();
 
         const result = await this.refreshDiscoInfo({ timeout: DISCO_INFO_TIMEOUT_ON_JOIN });
         const is_new = result instanceof ItemNotFoundError;
@@ -215,6 +302,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             return;
         }
         log.info(`MUC ${this.get('jid')} sending join presence`);
+        this.#heard_at = Date.now();
         api.send(await this.constructJoinPresence(password, is_new));
         if (is_new) await this.refreshDiscoInfo();
     }
@@ -223,7 +311,12 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * Clear stale cache and re-join a MUC we've been in before.
      */
     rejoin() {
-        log.info(`MUC ${this.get('jid')} rejoin() called, current status: ${this.session.get('connection_status')}`);
+        const status = this.session.get('connection_status');
+        log.info(`MUC ${this.get('jid')} rejoin() called, current status: ${status}`);
+        // Loaded while offline, so it's entered once we've logged in. Marking
+        // it disconnected now, when it can't be joined yet, would prevent that.
+        if (status === ROOMSTATUS.OFFLINE && !api.connection.authenticated()) return;
+
         this.session.save('connection_status', ROOMSTATUS.DISCONNECTED);
         this.registerHandlers();
         this.clearOccupantsCache();
@@ -268,8 +361,10 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     clearOccupantsCache() {
         if (this.occupants.length) {
-            // Remove non-members when reconnecting
+            // Remove non-members when reconnecting. Members are kept, but are
+            // offline until the room sends us their presence again.
             this.occupants.filter((o) => !o.isMember()).forEach((o) => o.destroy());
+            this.occupants.forEach((o) => o.save({ presence: 'offline', show: undefined, status: undefined }));
         } else {
             // Looks like we haven't restored occupants from cache, so we clear it.
             this.occupants.clearStore();
@@ -381,7 +476,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * @param {MUCOccupant} occupant
      */
     onOccupantPresenceChanged(occupant) {
-        if (occupant.get('states').includes('303')) {
+        if (occupant.get('states').includes('303') || occupant.get('is_self') || !this.isEntered()) {
             return;
         }
         if (occupant.get('presence') === 'offline' && isInfoVisible(converse.MUC_TRAFFIC_STATES.EXITED)) {
@@ -394,10 +489,11 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     async onRoomEntered() {
         await this.occupants.fetchMembers();
         if (api.settings.get('clear_messages_on_reconnection')) {
-            await this.clearMessages();
+            await this.clearMessages({ keep_pending: true });
         } else {
             await this.fetchMessages();
         }
+        this.sendPendingMessages();
         /**
          * Triggered when the user has entered a new MUC
          * @event _converse#enteredNewRoom
@@ -415,6 +511,13 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     async onConnectionStatusChanged() {
         if (this.isEntered()) {
+            // A MUC loaded while offline, which was restored from the cache,
+            // fetching what entering it would.
+            if (this.session.previous('connection_status') === ROOMSTATUS.OFFLINE) {
+                this.sendPendingMessages();
+                return;
+            }
+
             if (this.isRAICandidate()) {
                 try {
                     await this.leave();
@@ -430,7 +533,15 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     async onReconnection() {
         log.info(`MUC ${this.get('jid')} onReconnection called, status: ${this.session.get('connection_status')}`);
-        await this.rejoin();
+        const was_entered = !!this.session.get('was_entered');
+        this.session.save('was_entered', false);
+        if (was_entered && api.connection.get().hasResumed()) {
+            // The resumed stream kept us in the MUC, and brings what we missed.
+            this.registerHandlers();
+            this.session.save('connection_status', ROOMSTATUS.ENTERED);
+        } else {
+            await this.rejoin();
+        }
         this.announceReconnection();
     }
 
@@ -695,7 +806,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         /**
          * Triggered when a groupchat message stanza has been received and parsed.
          * @event _converse#message
-         * @type {object}
+         * @type {Record<string, any>}
          * @property {import('./types').MUCMessageEventData} data
          */
         api.trigger('message', data);
@@ -712,6 +823,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         const connection = api.connection.get();
         this.presence_handler = connection.addHandler(
             /** @param {Element} stanza */ (stanza) => {
+                this.#heard_at = Date.now();
                 this.onPresence(stanza);
                 return true;
             },
@@ -737,6 +849,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
         this.message_handler = connection.addHandler(
             /** @param {Element} stanza */ (stanza) => {
+                this.#heard_at = Date.now();
                 this.handleMessageStanza(stanza);
                 return true;
             },
@@ -860,33 +973,60 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     /**
-     * Retract one of your messages in this groupchat
+     * Retract one of your messages in this groupchat. Without a session the
+     * message is shown as retracted, with `retraction_pending` set, and the
+     * retraction is sent once the groupchat is entered again. A message that's
+     * itself still pending is removed instead.
      * @param {BaseMessage} message - The message which we're retracting.
      */
     async retractOwnMessage(message) {
+        if (this.discardIfUnsent(message)) return;
+
+        const retracted = {
+            retracted: new Date().toISOString(),
+            retracted_id: message.get('id'),
+            retraction_id: getUniqueId(),
+        };
+        if (!api.connection.authenticated()) {
+            message.save({ ...retracted, retraction_pending: true });
+            return;
+        }
+        // Optimistic, and not saved: the groupchat reflects the retraction.
+        message.set(retracted);
+        await this.#sendRetraction(message);
+    }
+
+    /**
+     * Sends the retraction of a message that was retracted without a session.
+     * @param {BaseMessage} message
+     */
+    async sendPendingRetraction(message) {
+        await message.save({ retraction_pending: undefined }, { promise: true });
+        // Not awaited: the groupchat's confirmation mustn't hold up the pending messages.
+        this.#sendRetraction(message).catch((e) => log.error(e));
+    }
+
+    /**
+     * Sends the retraction that a message is marked with, and undoes the mark
+     * if the groupchat doesn't confirm it in time.
+     * @param {BaseMessage} message
+     */
+    async #sendRetraction(message) {
         const __ = _converse.__;
         const editable = message.get('editable');
-        const retraction_id = getUniqueId();
-        const id = message.get('id');
 
         const stanza = stx`
-            <message id="${retraction_id}"
+            <message id="${message.get('retraction_id')}"
                      to="${this.get('jid')}"
                      type="groupchat"
                      xmlns="jabber:client">
-                <retract id="${id}" xmlns="${Strophe.NS.RETRACT}"/>
+                <retract id="${message.get('retracted_id')}" xmlns="${Strophe.NS.RETRACT}"/>
                 <body>/me retracted a message</body>
                 <store xmlns="${Strophe.NS.HINTS}"/>
                 <fallback xmlns="${Strophe.NS.FALLBACK}" for="${Strophe.NS.RETRACT}" />
             </message>`;
 
-        // Optimistic save
-        message.set({
-            retracted: new Date().toISOString(),
-            retracted_id: id,
-            retraction_id: retraction_id,
-            editable: false,
-        });
+        message.set({ editable: false });
         const result = await this.sendTimedMessage(stanza);
 
         if (u.isErrorStanza(result)) {
@@ -906,8 +1046,11 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     /**
      * Retract someone else's message in this groupchat.
+     * If the message was corrected (XEP-0308), all its versions are retracted.
      * @param {MUCMessage} message - The message which we're retracting.
      * @param {string} [reason] - The reason for retracting the message.
+     * @returns {Promise<Element|null>} The response to the retraction of the
+     *  original version, or `null` if it timed out.
      * @example
      *  const room = await api.rooms.get(jid);
      *  const message = room.messages.findWhere({'body': 'Get rich quick!'});
@@ -921,10 +1064,16 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             moderated: 'retracted',
             moderated_by: bare_jid,
             moderated_id: message.get('msgid'),
+            moderation_incomplete: undefined,
             moderation_reason: reason,
             editable: false,
+            retracted: new Date().toISOString(),
         });
-        const result = await this.sendRetractionIQ(message, reason);
+        // The room archives each version separately, so each needs its own retraction.
+        // The corrections are only retracted once the original has been, so that a
+        // refused moderation doesn't leave the message partially removed.
+        const [original_id, ...correction_ids] = message.getStanzaIDs(this.get('jid'));
+        const result = await this.sendRetractionIQ(message, reason, original_id);
         if (result === null || u.isErrorStanza(result)) {
             // Undo the save if something went wrong
             message.save({
@@ -933,7 +1082,16 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 moderated_by: undefined,
                 moderated_id: undefined,
                 moderation_reason: undefined,
+                retracted: undefined,
             });
+            return result;
+        }
+
+        const correction_results = await Promise.all(
+            correction_ids.map((id) => this.sendRetractionIQ(message, reason, id)),
+        );
+        if (correction_results.some((r) => r === null || u.isErrorStanza(r))) {
+            message.save({ moderation_incomplete: true });
         }
         return result;
     }
@@ -942,11 +1100,13 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * Sends an IQ stanza to the XMPP server to retract a message in this groupchat.
      * @param {MUCMessage} message - The message which we're retracting.
      * @param {string} [reason] - The reason for retracting the message.
+     * @param {string} [stanza_id] - The XEP-0359 stanza-id of the version of the
+     *  message to retract. Defaults to that of the original version.
      */
-    sendRetractionIQ(message, reason) {
+    sendRetractionIQ(message, reason, stanza_id = message.get(`stanza_id ${this.get('jid')}`)) {
         const iq = stx`
             <iq to="${this.get('jid')}" type="set" xmlns="jabber:client">
-                <moderate id="${message.get(`stanza_id ${this.get('jid')}`)}" xmlns="${Strophe.NS.MODERATE}">
+                <moderate id="${stanza_id}" xmlns="${Strophe.NS.MODERATE}">
                     <retract xmlns="${Strophe.NS.RETRACT}"/>
                     ${reason ? stx`<reason>${reason}</reason>` : ''}
                 </moderate>
@@ -962,15 +1122,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * @param {string} [new_jid] - The JID of the new groupchat which replaces this one.
      */
     sendDestroyIQ(reason, new_jid) {
-        const iq = stx`
-            <iq to="${this.get('jid')}" type="set" xmlns="jabber:client">
-                <query xmlns="${Strophe.NS.MUC_OWNER}">
-                    <destroy ${new_jid ? Stanza.unsafeXML(`jid="${Strophe.xmlescape(new_jid)}"`) : ''}>
-                        ${reason ? stx`<reason>${reason}</reason>` : ''}
-                    </destroy>
-                </query>
-            </iq>`;
-        return api.sendIQ(iq);
+        return api.rooms.destroy(this.get('jid'), { reason, new_jid });
     }
 
     /**
@@ -990,37 +1142,82 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
         // Delete the features model
         if (this.features) {
-            await new Promise((resolve) =>
-                this.features.destroy({
-                    success: resolve,
-                    error: (_, e) => {
-                        log.error(e);
-                        resolve();
-                    },
-                }),
+            await /** @type {Promise<void>} */ (
+                new Promise((resolve) =>
+                    this.features.destroy({
+                        success: resolve,
+                        error: (_, e) => {
+                            log.error(e);
+                            resolve();
+                        },
+                    }),
+                )
             );
         }
         // Delete disco entity
         const disco_entity = _converse.state.disco_entities?.get(this.get('jid'));
         if (disco_entity) {
-            await new Promise((resolve) =>
-                disco_entity.destroy({
-                    success: resolve,
-                    error: (_, e) => {
-                        log.error(e);
-                        resolve();
-                    },
-                }),
+            await /** @type {Promise<void>} */ (
+                new Promise((resolve) =>
+                    disco_entity.destroy({
+                        success: resolve,
+                        error: (_, e) => {
+                            log.error(e);
+                            resolve();
+                        },
+                    }),
+                )
             );
         }
     }
 
     /**
-     * @typedef {Object} CloseEvent
-     * @property {string} name
-     * @param {CloseEvent} [ev]
+     * A room is kept through an anonymous reconnection, since the new account
+     * can rejoin it.
      */
-    async close(ev) {
+    survivesReset() {
+        return true;
+    }
+
+    /**
+     * Also removes what's stored of the room's occupants, including the
+     * private messages exchanged with them, and of the room itself.
+     */
+    async clearCache() {
+        const occupants = this.occupants?.models ?? [];
+        await Promise.all([super.clearCache(), ...occupants.map((o) => o.messages?.clearStore({ silent: true }))]);
+        // They're removed below, out of reach of `unload()`.
+        occupants.forEach((o) => o.unload());
+        await this.occupants?.clearStore({ silent: true });
+        await Promise.all(
+            [this.session, this.features, this.config].map(
+                (m) =>
+                    m &&
+                    /** @type {Promise<void>} */ (
+                        new Promise((resolve) =>
+                            m.destroy({
+                                success: resolve,
+                                error: (_, e) => {
+                                    log.error(e);
+                                    resolve();
+                                },
+                            }),
+                        )
+                    ),
+            ),
+        );
+    }
+
+    unload() {
+        this.removeHandlers();
+        this.debouncedRejoin?.cancel();
+        this.session?.off();
+        this.occupants?.forEach((o) => o.unload());
+        [this.features, this.config, this.occupants].forEach((m) => m?.stopListening());
+        super.unload();
+    }
+
+    async close() {
         const { ENTERED, CLOSING } = ROOMSTATUS;
         const was_entered = this.session.get('connection_status') === ENTERED;
 
@@ -1030,30 +1227,29 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
         this.occupants.clearStore();
 
-        const is_closed_by_user = ev?.name !== 'closeAllChatBoxes';
-        if (is_closed_by_user) {
-            await this.unregisterNickname();
-            if (api.settings.get('muc_clear_messages_on_leave')) {
-                this.clearMessages();
-            }
-            /**
-             * Triggered when the user leaves a MUC
-             * @event _converse#leaveRoom
-             * @type {MUC}
-             * @example _converse.api.listen.on('leaveRoom', model => { ... });
-             */
-            api.trigger('leaveRoom', this);
+        await this.unregisterNickname();
+        if (api.settings.get('muc_clear_messages_on_leave')) {
+            this.clearMessages();
         }
+        /**
+         * Triggered when the user leaves a MUC
+         * @event _converse#leaveRoom
+         * @type {MUC}
+         * @example _converse.api.listen.on('leaveRoom', model => { ... });
+         */
+        api.trigger('leaveRoom', this);
 
         // Delete the session model
-        await new Promise((success) =>
-            this.session.destroy({
-                success,
-                error: (_, e) => {
-                    log.error(e);
-                    success();
-                },
-            }),
+        await /** @type {Promise<void>} */ (
+            new Promise((success) =>
+                this.session.destroy({
+                    success,
+                    error: (_, e) => {
+                        log.error(e);
+                        success();
+                    },
+                }),
+            )
         );
         return super.close();
     }
@@ -1064,7 +1260,9 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     canPostMessages() {
-        return this.isEntered() && !(this.features.get('moderated') && this.getOwnRole() === 'visitor');
+        // What's written offline is sent once the MUC is entered again.
+        const entered = this.isEntered() || this.isEnteredOffline();
+        return entered && !(this.features.get('moderated') && this.getOwnRole() === 'visitor');
     }
 
     /**
@@ -1163,10 +1361,6 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         const origin_id = getUniqueId();
         const body = text ? u.emojis.shortnamesToUnicode(text) : undefined;
 
-        // Get reply attributes from chatbox model if replying to a message
-        const reply_to_id = this.get('reply_to_id');
-        const reply_to = this.get('reply_to');
-
         attrs = Object.assign(
             {},
             attrs,
@@ -1175,8 +1369,6 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 is_spoiler,
                 origin_id,
                 references,
-                reply_to_id,
-                reply_to,
                 id: origin_id,
                 msgid: origin_id,
                 from: `${this.get('jid')}/${this.get('nick')}`,
@@ -1191,12 +1383,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         );
 
         // Add XEP-0461 reply fallback before the hook
-        attrs = this.addReplyFallback(attrs);
-
-        // Clear reply state after capturing it
-        if (reply_to_id) {
-            this.save({ reply_to_id: undefined, reply_to: undefined });
-        }
+        attrs = this.addReplyFallback({ ...attrs, ...this.takeReplyAttributes(attrs) });
 
         /**
          * *Hook* which allows plugins to update the attributes of an outgoing
@@ -1276,7 +1463,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
          * After the user has sent out a direct invitation (as per XEP-0249),
          * to a roster contact, asking them to join a room.
          * @event _converse#chatBoxMaximized
-         * @type {object}
+         * @type {Record<string, any>}
          * @property {MUC} room
          * @property {string} recipient - The JID of the person being invited
          * @property {string} reason - The original reason for the invitation
@@ -1379,49 +1566,16 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     /**
-     * Given a <field> element, return a copy with a <value> child if
-     * we can find a value for it in this rooms config.
-     * @param {Element} field
-     * @returns {Element}
+     * Configures the groupchat with the settings in its `roomconfig`
+     * attribute, as {@link api.rooms.config.set} does: a setting that isn't
+     * in the configuration form, or a value its field doesn't take, is
+     * refused, and nothing is sent. The form is submitted even if it changes
+     * nothing, which unlocks a groupchat we've just created.
+     * @returns {Promise<import('./types').RoomConfigurationChange>}
+     * @throws {import('./owner/utils.js').RoomSettingsError} If any setting won't do
      */
-    addFieldValue(field) {
-        const type = field.getAttribute('type');
-        if (type === 'fixed') {
-            return field;
-        }
-        const fieldname = field.getAttribute('var').replace('muc#roomconfig_', '');
-        const config = this.get('roomconfig');
-        if (fieldname in config) {
-            let values;
-            switch (type) {
-                case 'boolean':
-                    values = [config[fieldname] ? 1 : 0];
-                    break;
-                case 'list-multi':
-                    values = config[fieldname];
-                    break;
-                default:
-                    values = [config[fieldname]];
-            }
-            field.innerHTML = values.map((v) => $build('value').t(v)).join('');
-        }
-        return field;
-    }
-
-    /**
-     * Automatically configure the groupchat based on this model's
-     * 'roomconfig' data.
-     * @returns {Promise<Element>}
-     * Returns a promise which resolves once a response IQ has
-     * been received.
-     */
-    async autoConfigureChatRoom() {
-        const stanza = await this.fetchRoomConfiguration();
-        const fields = sizzle('field', stanza);
-        const configArray = fields.map((f) => this.addFieldValue(f));
-        if (configArray.length) {
-            return this.sendConfiguration(configArray);
-        }
+    autoConfigureChatRoom() {
+        return api.rooms.config.set(this.get('jid'), this.get('roomconfig') ?? {}, { force: true });
     }
 
     /**
@@ -1699,7 +1853,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * Then compute the delta between those users and
      * the passed in members, and if it exists, send the delta
      * to the XMPP server to update the member list.
-     * @param {object} members - Map of member jids and affiliations.
+     * @param {import('./types').AffiliationChange[]} members - The members and their affiliations.
      * @returns {Promise}
      *  A promise which is resolved once the list has been
      *  updated or once it's been established there's no need
@@ -1808,9 +1962,19 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 </iq>`,
             );
         } catch (e) {
-            if (sizzle(`not-allowed[xmlns="${Strophe.NS.STANZAS}"]`, e).length) {
+            if (
+                sizzle(
+                    `not-allowed[xmlns="${Strophe.NS.STANZAS}"]`,
+                    /** @type {Document|DocumentFragment|Element} */ (e),
+                ).length
+            ) {
                 err_msg = __("You're not allowed to register yourself in this groupchat.");
-            } else if (sizzle(`registration-required[xmlns="${Strophe.NS.STANZAS}"]`, e).length) {
+            } else if (
+                sizzle(
+                    `registration-required[xmlns="${Strophe.NS.STANZAS}"]`,
+                    /** @type {Document|DocumentFragment|Element} */ (e),
+                ).length
+            ) {
                 err_msg = __("You're not allowed to register in this groupchat because it's members-only.");
             }
             log.error(e);
@@ -1836,7 +2000,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 </iq>`,
             );
         } catch (e) {
-            const err = await parseErrorStanza(e);
+            const err = await parseErrorStanza(/** @type {Element|Error} */ (e));
             if (err?.name === 'service-unavailable') {
                 log.error("Can't register your nickname in this groupchat, it doesn't support registration.");
             } else if (err?.name === 'bad-request') {
@@ -1889,13 +2053,13 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             return true;
         }
 
-        const occupant = this.occupants.findOccupant(attrs);
+        const occupant = this.occupants.findOccupant(attrs) || this.occupants.findOccupantWithoutId(attrs);
         // Destroy an unavailable occupant if this isn't a nick change operation and if they're not affiliated
         if (
             attrs.type === 'unavailable' &&
             occupant &&
             !attrs.codes.includes(converse.MUC_NICK_CHANGED_CODE) &&
-            !['admin', 'owner', 'member'].includes(attrs['affiliation'])
+            !MEMBER_AFFILIATIONS.includes(attrs.affiliation)
         ) {
             // Before destroying we set the new attrs, so that we can show the disconnection message
             occupant.set({
@@ -1921,8 +2085,22 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 modified = true;
                 this.set('nick', attrs.nick);
             }
-            if (this.features.get(Strophe.NS.OCCUPANTID) && this.get('occupant-id') !== attrs.occupant_id) {
+            if (
+                this.features.get(Strophe.NS.OCCUPANTID) &&
+                attrs.occupant_id &&
+                this.get('occupant_id') !== attrs.occupant_id
+            ) {
                 modified = true;
+                if (this.get('occupant_id')) {
+                    // Our occupant id changed, so the room was created anew
+                    // (e.g. a temporary one after everyone left). The room
+                    // sends our own presence last, so the occupants still
+                    // offline from before are gone.
+                    this.occupants
+                        .filter((o) => o !== occupant && o.get('presence') === 'offline')
+                        .forEach((o) => o.destroy());
+                    this.set('recreated_at', new Date().toISOString());
+                }
                 this.set('occupant_id', attrs.occupant_id);
             }
             modified && this.save();
@@ -2004,7 +2182,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     /**
      * Handle a possible subject change and return `true` if so.
-     * @param {object} attrs - Attributes representing a received
+     * @param {Record<string, any>} attrs - Attributes representing a received
      *  message, as returned by {@link parseMUCMessage}
      */
     async handleSubjectChange(attrs) {
@@ -2047,7 +2225,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     /**
      * Is this a chat state notification that can be ignored,
      * because it's old or because it's from us.
-     * @param {Object} attrs - The message attributes
+     * @param {Record<string, any>} attrs - The message attributes
      */
     ignorableCSN(attrs) {
         return attrs.chat_state && !attrs.body && (attrs.is_delayed || this.isOwnMessage(attrs));
@@ -2094,13 +2272,32 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             from_muc: attrs.from_muc,
         };
 
+        /**
+         * Only the reflection of the version we sent last confirms it, not a late one
+         * of an earlier version. Each correction gets a new origin-id.
+         * @param {boolean} is_correction - Whether the reflection is of a correction
+         */
+        const confirms = (is_correction) =>
+            !message.get('received') &&
+            (attrs.origin_id ? attrs.origin_id === message.get('origin_id') : is_correction || !message.get('edited'));
+
         if (this.isMUCReflectedMessage(message, attrs)) {
-            const stanza_id_keys = Object.keys(attrs).filter((k) => k.startsWith('stanza_id'));
+            const stanza_id_keys = Object.keys(getStanzaIDsByJID(attrs)).map((by_jid) => `stanza_id ${by_jid}`);
             return {
                 ...new_attrs,
                 ...pick(attrs, [...stanza_id_keys, 'occupant_id']),
-                ...(message.get('received') ? {} : { received: new Date().toISOString() }),
-                ...(attrs.body !== undefined ? { body: attrs.body } : {}),
+                ...(confirms(false) ? { received: new Date().toISOString() } : {}),
+                // Once corrected, the message's original body is out of date
+                ...(attrs.body !== undefined && !message.get('edited') ? { body: attrs.body } : {}),
+            };
+        } else if (this.isOwnMessage(attrs) && attrs.replace_id === message.get('msgid')) {
+            // The room reflected our correction of this message. The message keeps
+            // its original stanza-id and gains that of the correction. Sending the
+            // correction cleared `received`, which its reflection sets again.
+            return {
+                ...new_attrs,
+                correction_stanza_ids: message.getCorrectionStanzaIDs(attrs),
+                ...(confirms(true) ? { received: new Date().toISOString() } : {}),
             };
         }
         return new_attrs;
@@ -2109,17 +2306,57 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     /**
      * Send a MUC-0410 MUC Self-Ping stanza to room to determine
      * whether we're still joined.
-     * @returns {Promise<boolean>}
+     * @param {boolean} [was_entered] - Whether we were in the MUC. If not, there's no need to ask.
+     * @returns {Promise<boolean|null>} Null if the answer doesn't say, as when the MUC can't be reached
      */
-    async isJoined() {
-        if (!this.isEntered()) {
+    async isJoined(was_entered = this.isEntered()) {
+        if (!was_entered) {
             log.info(`isJoined: not pinging MUC ${this.get('jid')} since we're not entered`);
             return false;
         }
-        if (!api.connection.connected()) {
+        if (!api.connection.authenticated()) {
             await new Promise((resolve) => api.listen.once('reconnected', resolve));
         }
-        return api.ping(`${this.get('jid')}/${this.get('nick')}`);
+        const result = await sendPing(`${this.get('jid')}/${this.get('nick')}`, 10000);
+        if (result === null) {
+            log.warn(`isJoined: timeout while pinging MUC ${this.get('jid')}`);
+            return null;
+        }
+        if (!u.isErrorStanza(result)) return true;
+
+        const condition = getErrorCondition(result.querySelector('error'));
+        if (condition === 'item-not-found') {
+            // Our nickname has just changed (XEP-0410), or the MUC no longer
+            // exists, as when a server restart lost it.
+            return !((await this.refreshDiscoInfo({ timeout: 10000 })) instanceof ItemNotFoundError);
+        }
+        if (['remote-server-not-found', 'remote-server-timeout'].includes(condition)) {
+            // The MUC can't be reached at the moment (XEP-0410).
+            return null;
+        }
+        // The MUC passed the ping on to one of our clients, which doesn't answer pings.
+        return ['service-unavailable', 'feature-not-implemented'].includes(condition);
+    }
+
+    /**
+     * Makes sure we're still in the MUC, after it has been silent for the given
+     * time: we may have been dropped from it without being told. A join that
+     * hasn't been answered in that time is tried again.
+     * @param {number} silence - Milliseconds
+     * @returns {Promise<void>}
+     */
+    async keepEntered(silence) {
+        if (Date.now() - this.#heard_at < silence) return;
+
+        const status = this.session.get('connection_status');
+        if (status === ROOMSTATUS.ENTERED) {
+            // Not pinged again while the answer is awaited.
+            this.#heard_at = Date.now();
+            await this.rejoinIfNecessary();
+        } else if (status === ROOMSTATUS.CONNECTING) {
+            log.info(`MUC ${this.get('jid')} didn't answer our join, joining again`);
+            await this.rejoin();
+        }
     }
 
     /**
@@ -2143,21 +2380,27 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     /**
      * Check whether we're still joined and re-join if not
+     * @param {boolean} [was_entered] - Whether we were in the MUC. If not, there's no need to ask.
      */
-    async rejoinIfNecessary() {
+    async rejoinIfNecessary(was_entered = this.isEntered()) {
         if (this.isRAICandidate()) {
             log.debug(`rejoinIfNecessary: not rejoining hidden MUC "${this.get('jid')}" since we're using RAI`);
             return true;
         }
 
-        if (!(await this.isJoined())) {
+        const status = this.session.get('connection_status');
+        // If the answer doesn't say, we're asked again later.
+        if ((await this.isJoined(was_entered)) === false) {
+            // Left, or joined again, while we were asking.
+            if (this.session.get('connection_status') !== status) return false;
+
             this.rejoin();
             return true;
         }
     }
 
     /**
-     * @param {object} attrs
+     * @param {MessageAttributes} attrs
      * @returns {Promise<boolean>}
      */
     async shouldShowErrorMessage(attrs) {
@@ -2175,11 +2418,24 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     /**
+     * Finds the message to which the room assigned the given XEP-0359
+     * stanza-id, either for its original version or for one of its
+     * XEP-0308 corrections.
+     * @param {string} stanza_id
+     * @returns {MUCMessage|undefined}
+     */
+    getMessageByStanzaID(stanza_id) {
+        const muc_jid = this.get('jid');
+        // The collection also holds models which aren't messages, e.g. MAM placeholders
+        return this.messages.models.find((m) => m.getStanzaIDs?.(muc_jid).includes(stanza_id));
+    }
+
+    /**
      * Looks whether we already have a moderation message for this
      * incoming message. If so, it's considered "dangling" because
      * it probably hasn't been applied to anything yet, given that
      * the relevant message is only coming in now.
-     * @param {object} attrs - Attributes representing a received
+     * @param {Record<string, any>} attrs - Attributes representing a received
      *  message, as returned by {@link parseMUCMessage}
      * @returns {MUCMessage}
      */
@@ -2208,7 +2464,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     /**
      * Handles message moderation based on the passed in attributes.
-     * @param {object} attrs - Attributes representing a received
+     * @param {MUCMessageAttributes} attrs - Attributes representing a received
      *  message, as returned by {@link parseMUCMessage}
      * @returns {Promise<boolean>} Returns `true` or `false` depending on
      *  whether a message was moderated or not.
@@ -2221,24 +2477,44 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             'moderated_by_id',
             'moderated_id',
             'moderation_reason',
+            'retracted',
         ];
         if (attrs.moderated === 'retracted') {
-            const query = {};
-            const key = `stanza_id ${this.get('jid')}`;
-            query[key] = attrs.moderated_id;
-            const message = this.messages.findWhere(query);
+            // The moderation stanza's time is when the message was removed
+            attrs = { ...attrs, retracted: attrs.time };
+            const message = this.getMessageByStanzaID(attrs.moderated_id);
             if (!message) {
                 attrs['dangling_moderation'] = true;
                 await this.createMessage(attrs);
                 return true;
             }
-            message.save(pick(attrs, MODERATION_ATTRIBUTES));
+            // A moderator's client may moderate each version of a corrected message
+            // separately. Only the first of those, or the one naming the original, counts.
+            const is_original = attrs.moderated_id === message.get(`stanza_id ${this.get('jid')}`);
+            if (is_original || message.get('moderated') !== 'retracted') {
+                message.save(pick(attrs, MODERATION_ATTRIBUTES));
+            }
             return true;
         } else {
             // Check if we have dangling moderation message
             const message = this.findDanglingModeration(attrs);
             if (message) {
                 const moderation_attrs = pick(message.attributes, MODERATION_ATTRIBUTES);
+                // If the moderation was of a correction of a message we already have,
+                // or of the original of a correction we received first, it applies to
+                // that message instead of to a placeholder.
+                const corrected = attrs.replace_id
+                    ? this.getCorrectedMessage(attrs)
+                    : this.handleOriginalOfCorrection(attrs);
+                if (corrected && corrected !== message) {
+                    if (attrs.replace_id) await this.handleCorrection(attrs);
+                    // A moderation naming the original takes precedence (see above)
+                    if (!attrs.replace_id || corrected.get('moderated') !== 'retracted') {
+                        corrected.save(moderation_attrs);
+                    }
+                    message.destroy();
+                    return true;
+                }
                 const new_attrs = Object.assign({ dangling_moderation: false }, attrs, moderation_attrs);
                 delete new_attrs['id']; // Delete id, otherwise a new cache entry gets created
                 message.save(new_attrs);
@@ -2421,10 +2697,11 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             return false;
         }
         attrs.activities?.forEach((activity_attrs) => {
-            const data = Object.assign(attrs, activity_attrs);
+            const data = { ...attrs, ...activity_attrs };
             this.createMessage(data);
             // Trigger so that notifications are shown
-            api.trigger('message', { 'attrs': data, 'chatbox': this });
+            const event_data = /** @type {import('./types').MUCMessageEventData} */ ({ attrs: data, chatbox: this });
+            api.trigger('message', event_data);
         });
         return !!attrs.activities.length;
     }
@@ -2531,7 +2808,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         if (!disconnected) {
             return;
         }
-        const { STATUS_CODE_MESSAGES } = /** @type {UserMessage} */ (_converse.labels.muc);
+        const { STATUS_CODE_MESSAGES } = /** @type {MUCLabels} */ (_converse.labels.muc);
         const message = STATUS_CODE_MESSAGES[codes[0]];
         const status = codes.includes('301') ? ROOMSTATUS.BANNED : ROOMSTATUS.DISCONNECTED;
         this.setDisconnectionState(message, reason, actor?.nick, status);
@@ -2662,7 +2939,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             return;
         }
 
-        const { STATUS_CODE_MESSAGES } = /** @type {UserMessage} */ (_converse.labels.muc);
+        const { STATUS_CODE_MESSAGES } = /** @type {MUCLabels} */ (_converse.labels.muc);
         const message = STATUS_CODE_MESSAGES[code];
         const data = /** @type {InfoMessageAttributes} */ ({
             type: 'info',
@@ -2695,7 +2972,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             return;
         }
 
-        const { STATUS_CODE_MESSAGES } = /** @type {UserMessage} */ (_converse.labels.muc);
+        const { STATUS_CODE_MESSAGES } = /** @type {MUCLabels} */ (_converse.labels.muc);
         const message = STATUS_CODE_MESSAGES[code];
 
         if (message) {
@@ -2761,6 +3038,20 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         const error = stanza.querySelector('error');
         const error_type = error.getAttribute('type');
         const reason = sizzle(`text[xmlns="${Strophe.NS.STANZAS}"]`, error).pop()?.textContent;
+        const condition = getErrorCondition(error);
+        log.warn(
+            `MUC ${this.get('jid')} answered a presence with an error: ${condition}${reason ? ` (${reason})` : ''}`,
+        );
+
+        // Not the answer to a nickname change, which comes from the new nickname.
+        const from = stanza.getAttribute('from');
+        const to_us = from === this.get('jid') || Strophe.getResourceFromJid(from) === this.get('nick');
+        if (this.isEntered() && to_us && ['item-not-found', 'not-acceptable'].includes(condition)) {
+            // The answer to a presence update, from a MUC that has dropped us
+            // without telling us, so we go back in.
+            this.rejoinIfNecessary(true);
+            return;
+        }
 
         if (error_type === 'modify') {
             this.handleModifyError(stanza);
@@ -2773,7 +3064,7 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 const message = __('You are not on the member list of this groupchat.');
                 this.setDisconnectionState(message, reason);
             } else if (error.querySelector('forbidden')) {
-                const { STATUS_CODE_MESSAGES } = /** @type {UserMessage} */ (_converse.labels.muc);
+                const { STATUS_CODE_MESSAGES } = /** @type {MUCLabels} */ (_converse.labels.muc);
                 this.setDisconnectionState(STATUS_CODE_MESSAGES[301], reason, null, ROOMSTATUS.BANNED);
             }
         } else if (error_type === 'cancel') {
@@ -2892,7 +3183,29 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         await this.occupants.fetched;
 
         if (attrs['type'] === 'unavailable') {
+            if (attrs.destroyed) {
+                const { moved_jid, reason } = attrs.destroyed;
+                this.save({ moved_jid, destroyed_reason: reason });
+                this.session.save({ connection_status: ROOMSTATUS.DESTROYED });
+                return;
+            }
+            const was_entered = this.isEntered();
             this.handleDisconnection(attrs);
+            if (!was_entered) return;
+
+            if (attrs.codes.includes('333')) {
+                // Removed because of a technical problem, such as a stanza to us that bounced.
+                // The status text names the error, e.g. "Kicked: recipient unavailable".
+                const why = attrs.status ? ` (${attrs.status})` : '';
+                log.warn(`MUC ${this.get('jid')} removed us because of a technical problem${why}, rejoining`);
+                await this.rejoin();
+            } else if (!attrs.codes.some((c) => c === '303' || DISCONNECT_CODES.includes(c))) {
+                // With no reason given, as when an earlier session with our
+                // JID ends after we've rejoined from a new one, so we may
+                // still be in.
+                log.warn(`MUC ${this.get('jid')} removed us without saying why, checking whether to rejoin`);
+                await this.rejoinIfNecessary(true);
+            }
             return;
         }
 
@@ -2909,17 +3222,48 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             this.updateOccupantsOnPresence(attrs);
         }
 
-        const locked_room = attrs.codes.includes('201');
-        if (locked_room) {
-            if (this.get('auto_configure')) {
-                await this.autoConfigureChatRoom().then(() => this.refreshDiscoInfo());
-            } else if (api.settings.get('muc_instant_rooms')) {
-                // Accept default configuration
-                await this.sendConfiguration().then(() => this.refreshDiscoInfo());
-            } else {
-                api.modal.show('converse-muc-config-modal', { model: this });
-            }
+        if (attrs.codes.includes('201')) {
+            await this.onCreated();
         }
+    }
+
+    /**
+     * Called when our join created the groupchat, which the server keeps
+     * locked until its owner (us) configures it. The groupchat is configured
+     * from its `roomconfig` if `auto_configure` is set, else given the server's
+     * defaults if `muc_instant_rooms` is set, else `roomConfigurationRequired`
+     * is triggered, for a UI to show the configuration form. It's triggered too
+     * if `roomconfig` has a setting the server doesn't take. With nothing
+     * listening, the groupchat stays locked. Override it to decide differently,
+     * for example to cancel the configuration, which destroys the groupchat.
+     *
+     * It's called synchronously once the groupchat has been entered, in the
+     * same tick as the `change:connection_status` event that says so.
+     * @returns {Promise<void>}
+     */
+    async onCreated() {
+        if (this.get('auto_configure')) {
+            const configured = await this.autoConfigureChatRoom().then(
+                () => true,
+                (e) => {
+                    log.error(e);
+                    return false;
+                },
+            );
+            if (configured) return this.refreshDiscoInfo();
+        } else if (api.settings.get('muc_instant_rooms')) {
+            // Accept default configuration
+            await this.sendConfiguration().then(() => this.refreshDiscoInfo());
+            return;
+        }
+        /**
+         * Triggered when a groupchat we created is still locked, and needs
+         * its owner to configure it.
+         * @event _converse#roomConfigurationRequired
+         * @type {MUC}
+         * @example _converse.api.listen.on('roomConfigurationRequired', (room) => { ... });
+         */
+        api.trigger('roomConfigurationRequired', this);
     }
 
     /**

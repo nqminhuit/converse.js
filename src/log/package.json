@@ -1,6 +1,6 @@
 {
   "name": "@converse/log",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Logging utilities for Converse.js",
   "author": "JC Brand <jc@opkode.com>",
   "homepage": "https://conversejs.org",
@@ -28,7 +28,7 @@
   ],
   "scripts": {
     "test": "node --test test.js",
-    "types": "tsc"
+    "types": "cd ../.. && node node_modules/typescript/bin/tsc -p ./src/log/tsconfig.json"
   },
   "keywords": [
     "converse.js",
@@ -49,7 +49,7 @@
     "node": ">=16.0.0"
   },
   "devDependencies": {
-    "@types/node": "^25.9.3",
-    "typescript": "^5.5.4"
+    "@types/node": "^26.2.0",
+    "typescript": "^7.0.2"
   }
 }

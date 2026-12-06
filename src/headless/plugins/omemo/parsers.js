@@ -48,7 +48,7 @@ const DECRYPTION_ERROR_ATTRS = {
 };
 
 /**
- * @returns {object}
+ * @returns {Record<string, any>}
  */
 function getNoKeyErrorAttrs() {
     const { __ } = _converse;
@@ -82,9 +82,11 @@ function getDecryptionErrorAttributes(e) {
  */
 function handleDecryptionError(attrs, e) {
     if (e?.name === 'MessageCounterError') {
-        // XEP-0384: a message we already decrypted. Ignore it silently.
+        // XEP-0384: a message we already decrypted. Ignore it silently. Without a body it
+        // isn't stored as a message of its own, which would have no text. The copy that
+        // decrypted, if there is one, is the message.
         log.debug(`Ignoring a duplicate OMEMO message: ${e.message}`);
-        return attrs;
+        return Object.assign(attrs, { body: undefined, message: undefined, is_only_key: true });
     }
     log.error(`OMEMO decryption failed: ${e.name} ${e.message}`);
     return Object.assign(attrs, getDecryptionErrorAttributes(e));
@@ -227,7 +229,7 @@ async function decryptWhisperMessage(attrs) {
             return Object.assign(attrs, { 'is_only_key': true });
         }
     } catch (e) {
-        return handleDecryptionError(attrs, e);
+        return handleDecryptionError(attrs, /** @type {Error} */ (e));
     }
 }
 
@@ -242,7 +244,7 @@ async function decryptPrekeyWhisperMessage(attrs) {
     try {
         ({ plaintext: key_and_tag, ratchet } = await session_cipher.decryptPreKeyWhisperMessage(key, 'binary'));
     } catch (e) {
-        return handleDecryptionError(attrs, e);
+        return handleDecryptionError(attrs, /** @type {Error} */ (e));
     }
     fireHeartbeat(attrs, from_jid, attrs.encrypted.device_id, ratchet, Strophe.NS.OMEMO);
     try {
@@ -256,8 +258,9 @@ async function decryptPrekeyWhisperMessage(attrs) {
             return Object.assign(attrs, { 'is_only_key': true });
         }
     } catch (e) {
-        log.error(`${e.name} ${e.message}`);
-        return Object.assign(attrs, getDecryptionErrorAttributes(e));
+        const error = /** @type {Error} */ (e);
+        log.error(`${error.name} ${error.message}`);
+        return Object.assign(attrs, getDecryptionErrorAttributes(error));
     }
 }
 
@@ -359,7 +362,7 @@ async function decryptOMEMO2Message(stanza, attrs, chatbox) {
             ({ plaintext: key_and_tag, ratchet } = await session_cipher.decryptWhisperMessage(key_bytes, 'binary'));
         }
     } catch (e) {
-        return handleDecryptionError(attrs, e);
+        return handleDecryptionError(attrs, /** @type {Error} */ (e));
     }
 
     fireHeartbeat(attrs, from_jid, sender_device_id, ratchet, Strophe.NS.OMEMO2);
@@ -432,7 +435,7 @@ async function decryptOMEMO2Message(stanza, attrs, chatbox) {
          * room context.
          * @event _converse#parseEncryptedContent
          * @param {Element} content - The decrypted SCE `<content>` element
-         * @param {object} attrs - The message attributes parsed so far
+         * @param {Record<string, any>} attrs - The message attributes parsed so far
          * @param {import('../muc/muc.js').default} [chatbox] - The MUC model, if any
          * @example api.listen.on('parseEncryptedContent', parseReactionsMessage);
          */
@@ -442,21 +445,22 @@ async function decryptOMEMO2Message(stanza, attrs, chatbox) {
         // chat state / marker / reaction) is treated as a key-transport message
         // so it isn't shown as a blank message. `reaction_to_id` is added by the
         // reactions plugin via the hook above, so it's not on the base type.
-        const has_reaction = !!(/** @type {{reaction_to_id?: string}} */ (attrs)).reaction_to_id;
+        const has_reaction = !!(/** @type {{reaction_to_id?: string}} */ (attrs).reaction_to_id);
         if (has_reaction) {
             // The emoji body is only a legacy-OMEMO fallback (marked by a
             // XEP-0428 <fallback for="urn:xmpp:reactions:0">); the structured
             // <reactions> is what we act on. Drop it so the emoji isn't surfaced
             // as a standalone message alongside the reaction.
-            delete (/** @type {{plaintext?: string}} */ (attrs)).plaintext;
+            delete (/** @type {{plaintext?: string}} */ (attrs).plaintext);
         }
         if (!body && !attrs.chat_state && !attrs.is_marker && !attrs.is_markable && !has_reaction) {
             return Object.assign(attrs, { 'is_only_key': true });
         }
         return attrs;
     } catch (e) {
-        log.error(`SCE decryption failed: ${e.name} ${e.message}`);
-        return Object.assign(attrs, getDecryptionErrorAttributes(e));
+        const error = /** @type {Error} */ (e);
+        log.error(`SCE decryption failed: ${error.name} ${error.message}`);
+        return Object.assign(attrs, getDecryptionErrorAttributes(error));
     }
 }
 

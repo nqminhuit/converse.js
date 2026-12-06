@@ -9,6 +9,24 @@ import ModelWithMessages from './model-with-messages.js';
 const { u } = converse.env;
 
 /**
+ * Why a chat with these attributes isn't allowed, if it isn't.
+ * @param {import('@converse/skeletor').ModelAttributes} attrs
+ * @returns {string|undefined}
+ */
+function whyInvalid(attrs) {
+    if (!attrs.jid) {
+        return 'Ignored ChatBox without JID';
+    }
+    const room_jids = api.settings.get('auto_join_rooms').map((s) => (s instanceof Object ? s.jid : s));
+    const auto_join = api.settings.get('auto_join_private_chats').concat(room_jids);
+    if (api.settings.get('singleton') && !auto_join.includes(attrs.jid) && !api.settings.get('auto_join_on_invite')) {
+        const msg = `${attrs.jid} is not allowed because singleton is true and it's not being auto_joined`;
+        log.warn(msg);
+        return msg;
+    }
+}
+
+/**
  * Base class for all chat boxes. Provides common methods.
  */
 export default class ChatBoxBase extends ModelWithMessages(Model) {
@@ -27,21 +45,22 @@ export default class ChatBoxBase extends ModelWithMessages(Model) {
         this.set({ 'box_id': `box-${jid}` });
     }
 
+    /**
+     * Whether a chat with these attributes is to be created, when it's
+     * restored from storage. Asked before the chat exists, since a chat sets
+     * itself up as soon as it's made, and a MUC joins.
+     * @param {import('@converse/skeletor').ModelAttributes} attrs
+     * @returns {boolean}
+     */
+    static shouldCreate(attrs) {
+        return !whyInvalid(attrs);
+    }
+
+    /**
+     * @param {import('@converse/skeletor').ModelAttributes} attrs
+     */
     validate(attrs) {
-        if (!attrs.jid) {
-            return 'Ignored ChatBox without JID';
-        }
-        const room_jids = api.settings.get('auto_join_rooms').map((s) => (s instanceof Object ? s.jid : s));
-        const auto_join = api.settings.get('auto_join_private_chats').concat(room_jids);
-        if (
-            api.settings.get('singleton') &&
-            !auto_join.includes(attrs.jid) &&
-            !api.settings.get('auto_join_on_invite')
-        ) {
-            const msg = `${attrs.jid} is not allowed because singleton is true and it's not being auto_joined`;
-            log.warn(msg);
-            return msg;
-        }
+        return whyInvalid(attrs);
     }
 
     /**
@@ -79,7 +98,36 @@ export default class ChatBoxBase extends ModelWithMessages(Model) {
     }
 
     /**
-     * @param {Object} [_ev]
+     * Whether the chat is kept through an anonymous reconnection, for which
+     * the server gives out a new account. A chat that was had as the old
+     * account isn't, since it's no longer ours to carry on.
+     * @returns {boolean}
+     */
+    survivesReset() {
+        return false;
+    }
+
+    /**
+     * Removes what's stored of the chat, other than the chat itself, when the
+     * session ends on a device that doesn't keep its cache.
+     */
+    async clearCache() {
+        await this.messages?.clearStore({ silent: true });
+    }
+
+    /**
+     * Lets go of the chat in memory without closing it: nothing is sent, and
+     * what's stored of it is kept, for the next time its account logs in on
+     * a device that keeps its cache.
+     */
+    unload() {
+        clearTimeout(this.chat_state_timeout);
+        delete this.chat_state_timeout;
+        super.unload();
+    }
+
+    /**
+     * @param {Record<string, any>} [_ev]
      */
     async close(_ev) {
         if (await this.shouldDestroyOnClose()) {
@@ -98,7 +146,7 @@ export default class ChatBoxBase extends ModelWithMessages(Model) {
         }
 
         if (api.settings.get('clear_messages_on_reconnection')) {
-            await this.clearMessages();
+            await this.clearMessages({ keep_pending: true });
         }
         /**
          * Triggered once a chatbox has been closed.
@@ -121,8 +169,9 @@ export default class ChatBoxBase extends ModelWithMessages(Model) {
 
     async onReconnection() {
         if (api.settings.get('clear_messages_on_reconnection')) {
-            await this.clearMessages();
+            await this.clearMessages({ keep_pending: true });
         }
+        this.sendPendingMessages();
         this.announceReconnection();
     }
 }

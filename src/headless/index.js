@@ -3,7 +3,7 @@ import { _converse, api, constants as shared_constants, i18n, parsers } from './
 import u from './utils/index.js';
 import converse from './shared/api/public.js';
 
-export { Collection, EventEmitter, Model } from '@converse/skeletor';
+export { Collection, EventEmitter, Model, createSignals } from '@converse/skeletor';
 export { Builder, Stanza } from 'strophe.js';
 
 import BaseMessage from './shared/message.js';
@@ -21,12 +21,14 @@ export { EmojiPicker } from './plugins/emoji/index.js';
 export { Bookmark, Bookmarks } from './plugins/bookmarks/index.js'; // XEP-0199 XMPP Ping
 import './plugins/blocklist/index.js';
 import './plugins/bosh/index.js'; // XEP-0206 BOSH
+import './plugins/browser-credentials/index.js'; // Credential Management API
 import './plugins/caps/index.js'; // XEP-0115 Entity Capabilities
 export { ChatBox, Message, Messages } from './plugins/chat/index.js'; // RFC-6121 Instant messaging
 import './plugins/chatboxes/index.js';
 import './plugins/disco/index.js'; // XEP-0030 Service discovery
 import './plugins/adhoc/index.js'; // XEP-0050 Ad Hoc Commands
 import './plugins/headlines/index.js'; // Support for headline messages
+export { Call, Calls } from './plugins/jingle/index.js'; // XEP-0166 Jingle (RTP sessions)
 export { Device, Devices, DeviceList, DeviceLists } from './plugins/omemo/index.js'; // Support for headline messages
 
 // XEP-0313 Message Archive Management
@@ -37,6 +39,7 @@ export { MUCMessage, MUCMessages, MUC, MUCOccupant, MUCOccupants } from './plugi
 
 import './plugins/ping/index.js'; // XEP-0199 XMPP Ping
 import './plugins/pubsub/index.js'; // XEP-0060 Pubsub
+import './plugins/push/index.js'; // XEP-0357 Push Notifications
 import './plugins/time/index.js'; // XEP-0202 Entity Time
 export {
     MicroblogProfile,
@@ -54,6 +57,7 @@ import './plugins/version/index.js'; // XEP-0092 Software Version
 // RFC-6121 Contacts Roster
 export { RosterContact, RosterContacts, RosterFilter, Presence, Presences } from './plugins/roster/index.js';
 
+import './plugins/shared-worker/index.js'; // Connection shared by tabs
 import './plugins/smacks/index.js'; // XEP-0198 Stream Management
 export { Profile } from './plugins/status/index.js';
 export { VCard, VCards } from './plugins/vcard/index.js'; // XEP-0054 VCard-temp
@@ -62,12 +66,57 @@ export { VCard, VCards } from './plugins/vcard/index.js'; // XEP-0054 VCard-temp
 
 import * as omemo_constants from './plugins/omemo/constants.js';
 import * as muc_constants from './plugins/muc/constants.js';
-const constants = Object.assign({}, shared_constants, muc_constants, omemo_constants);
+import * as jingle_constants from './plugins/jingle/constants.js';
+/** @type {typeof shared_constants & typeof muc_constants & typeof omemo_constants & typeof jingle_constants} */
+const constants = Object.assign({}, shared_constants, muc_constants, omemo_constants, jingle_constants);
 
 Object.assign(_converse.constants, constants);
 
 import * as errors from './shared/errors.js';
 export { api, converse, _converse, i18n, log, u, constants, parsers, errors };
+
+// Types for plugins and the UI. The package publishes a single bundled
+// declaration file, so these have to be reachable from the entry point.
+/**
+ * @typedef {import('./shared/_converse.js').ConversePrivateGlobal} ConversePrivateGlobal
+ * @typedef {import('./shared/api/types').AttachSessionPayload} AttachSessionPayload
+ * @typedef {import('./shared/chatbox.js').default} ChatBoxBase
+ * @typedef {import('./shared/types').ChatBoxOrMUC} ChatBoxOrMUC
+ * @typedef {import('./shared/types').ClearSessionReason} ClearSessionReason
+ * @typedef {import('./shared/types').MessageAttributes} MessageAttributes
+ * @typedef {import('./shared/types').MessageEventData} MessageEventData
+ * @typedef {import('./shared/types').XFormField} XFormField
+ * @typedef {import('./utils/types').CredentialsHookPayload} CredentialsHookPayload
+ * @typedef {import('./utils/types').MediaURLMetadata} MediaURLMetadata
+ * @typedef {import('./utils/types').UnattendedLoginPayload} UnattendedLoginPayload
+ * @typedef {import('./plugins/adhoc/types').AdHocCommand} AdHocCommand
+ * @typedef {import('./plugins/adhoc/types').AdHocCommandAction} AdHocCommandAction
+ * @typedef {import('./plugins/adhoc/types').AdHocCommandNoteType} AdHocCommandNoteType
+ * @typedef {import('./plugins/adhoc/types').AdHocCommandResult} AdHocCommandResult
+ * @typedef {import('./plugins/disco/entity.js').default} DiscoEntity
+ * @typedef {import('./plugins/headlines/feed.js').default} HeadlinesFeed
+ * @typedef {import('./plugins/muc/types').ChannelSearchItem} ChannelSearchItem
+ * @typedef {import('./plugins/muc/types').MEPMessageAttributes} MEPMessageAttributes
+ * @typedef {import('./plugins/muc/types').MUCMessageAttributes} MUCMessageAttributes
+ * @typedef {import('./plugins/muc/types').MUCMessageEventData} MUCMessageEventData
+ * @typedef {import('./plugins/muc/types').MUCRoomInfo} MUCRoomInfo
+ * @typedef {import('./plugins/muc/types').MUCAffiliation} MUCAffiliation
+ * @typedef {import('./plugins/muc/types').NonOutcastAffiliation} NonOutcastAffiliation
+ * @typedef {import('./plugins/muc/types').AffiliationGrant} AffiliationGrant
+ * @typedef {import('./plugins/muc/types').AffiliationGrants} AffiliationGrants
+ * @typedef {import('./plugins/muc/types').AffiliationKept} AffiliationKept
+ * @typedef {import('./plugins/muc/types').AffiliationLists} AffiliationLists
+ * @typedef {import('./plugins/muc/types').RoomConfigField} RoomConfigField
+ * @typedef {import('./plugins/muc/types').RoomConfiguration} RoomConfiguration
+ * @typedef {import('./plugins/muc/types').RoomConfigurationChange} RoomConfigurationChange
+ * @typedef {import('./plugins/muc/types').RoomSetting} RoomSetting
+ * @typedef {import('./plugins/muc/types').RoomSettingChange} RoomSettingChange
+ * @typedef {import('./plugins/omemo/types').OMEMOVersion} OMEMOVersion
+ * @typedef {import('./shared/types').OpenPromise} OpenPromise
+ * @typedef {import('./plugins/time/types').ContactTime} ContactTime
+ * @typedef {import('./plugins/vcard/types').VCardData} VCardData
+ * @typedef {import('./plugins/version/types').SoftwareVersion} SoftwareVersion
+ */
 
 globalThis['converse'] = converse;
 

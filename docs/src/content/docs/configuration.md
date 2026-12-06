@@ -109,6 +109,7 @@ When a BOSH session is initially created, you'll receive three tokens. A JID (ja
 Converse needs these tokens in order to attach to that same session.
 
 In addition to setting [authentication](#authentication) to `prebind`, you'll also need to set the [prebind_url](#prebind_url) and [bosh_service_url](#bosh_service_url).
+Prebind is done by the `converse-bosh` plugin, so it only works in a browser, with that plugin enabled.
 
 Here's an example of Converse being initialized with these options:
 
@@ -190,9 +191,11 @@ Allows users to be invited to join MUC chatrooms. An "Invite" widget will appear
 
 ### allow_non_roster_messaging
 
-- Default: `false`
+- Default: `true`
 
 Determines whether you'll receive messages from users that are not in your roster. The XMPP specification allows for this (similar to email). Setting this to `true` increases your chances of receiving spam (when using a federated server), while setting it to `false` means that people not on your roster can't contact you unless one (or both) of you subscribe to one another's presence (i.e. adding as a roster contact).
+
+The same applies to incoming audio calls: when this is `false`, calls from people not on your roster are ignored without ringing.
 
 ### allow_public_bookmarks
 
@@ -289,7 +292,7 @@ If the [muc_domain](#muc_domain) is locked with the [locked_muc_domain](#locked_
 
 This option can be used to let Converse automatically log the user in as soon as the page loads.
 
-If [authentication](#authentication) is set to `login`, then you will also need to provide a valid `jid` and `password` values, either manually by passing them in, or by the [credentials_url](#credentials_url) setting. Setting a `credentials_url` is preferable to manually passing in `jid` and `password` values, because it allows better reconnection with [auto_reconnect](#auto_reconnect). When the connection drops, Converse will automatically fetch new login credentials from the `credentials_url` and reconnect.
+If [authentication](#authentication) is set to `login`, then you will also need to provide valid `jid` and `password` values, either by passing them in, or from a plugin (see [credential sources](/docs/development/plugin-development/#credential-sources)). A plugin can fetch new credentials, such as a fresh token, each time Converse reconnects with [auto_reconnect](#auto_reconnect).
 
 If [authentication](#authentication) is set to `anonymous`, then you will also need to provide the server's domain via the [jid](#jid) setting.
 
@@ -326,13 +329,29 @@ If the value is negative or `0`, the function is disabled.
 
 ### auto_reconnect
 
-- Default: `false`
+- Default: `true`
 
 Automatically reconnect to the XMPP server if the connection drops unexpectedly.
 
 This option works best when you have [authentication](#authentication) set to `prebind` and have also specified a `prebind_url` URL, from where Converse can fetch the BOSH tokens. In this case, Converse will automatically reconnect when the connection drops but also reestablish earlier lost connections (due to network outages, closing your laptop etc.).
 
 When [authentication](#authentication) is set to <span class="title-ref">login</span>, then this option will only work when the page hasn't been reloaded yet, because then the user's password has been wiped from memory. This configuration can however still be useful when using Converse in desktop apps, for example those based on [CEF](https://bitbucket.org/chromiumembedded/cef) or [electron](http://electron.atom.io/).
+
+#### Resuming a session without a connection
+
+With this setting on, a session is also resumed when Converse starts without a connection, for example when a laptop is opened on a train or a mobile app is restarted in a tunnel. Its contacts, chats, rooms and profile are loaded from the cache straight away, so that they can be read, and Converse connects in the background, retrying for as long as it takes. Presences aren't cached, so contacts show as offline until the connection is up. Rooms are joined once connected.
+
+While there's no connection, the web UI stays as it is and shows next to the user's status that it's offline or reconnecting. Messages can still be sent: they are shown as not sent yet, and go out once connected again. Converse retries at once when the browser reports that the network is back, or when the page is brought to the foreground.
+
+Converse remembers a session on this device once it has logged in, until the user logs out, so the next start after a logout shows the login form instead. A session is only resumed when all of these hold:
+
+- [authentication](#authentication) is set to `login`,
+- the device is trusted and [clear_cache_on_logout](#clear_cache_on_logout) is off,
+- Converse can log in again without asking the user: with stored SCRAM keys (see [reuse_scram_keys](#reuse_scram_keys)), with credentials from a plugin, with a password passed in, or with a password for the account that the browser's credential store hands over without asking the user (only browsers that store passwords for sites, through `PasswordCredential`, do).
+
+If the server rejects the stored credentials once the connection is up, for example because the password was changed elsewhere, or if no credentials are left to log in with, the session ends as if the user had logged out, and the login form shows why. A network failure, a timeout or an unavailable server never ends it. If the credentials log in to another account than the one that was resumed, what was loaded is dropped and that account's session starts afresh.
+
+A front end can retry the connection straight away with `api.connection.retry()`, for example when the browser fires its `online` event.
 
 ### auto_register_muc_nickname
 
@@ -397,6 +416,7 @@ Headless core plugins:
     converse-blocklist
     converse-bookmarks
     converse-bosh
+    converse-browser-credentials
     converse-caps
     converse-chat
     converse-chatboxes
@@ -409,8 +429,10 @@ Headless core plugins:
     converse-omemo
     converse-ping
     converse-pubsub
+    converse-push
     converse-reactions
     converse-roster
+    converse-shared-worker
     converse-smacks
     converse-status
     converse-vcard
@@ -435,7 +457,6 @@ View plugins (standard browser build):
     converse-notification
     converse-omemo-views
     converse-profile
-    converse-push
     converse-reaction-views
     converse-register
     converse-roomslist
@@ -467,6 +488,23 @@ The bosh_service_url setting takes the URL of a BOSH connection manager.
 Please refer to your XMPP server's documentation on how to enable BOSH. For more information, read this blog post: [Which BOSH server do you need?](http://metajack.im/2008/09/08/which-bosh-server-do-you-need)
 
 A more modern alternative to BOSH is to use [websockets](https://developer.mozilla.org/en/docs/WebSockets). Please see the `websocket-url` configuration setting.
+
+Note that this setting is superseded by any server-defined settings in host-meta when [discover_connection_methods](#discover_connection_methods) is enabled. If you want to avoid this, set [discover_connection_methods](#discover_connection_methods) to `false`.
+
+### call_ice_servers
+
+- Default: `[]`
+
+A list of ICE servers (STUN and/or TURN) used to establish the media connection for 1:1 audio calls. Each entry is an [RTCIceServer](https://developer.mozilla.org/en-US/docs/Web/API/RTCIceServer) object, for example:
+
+```javascript
+call_ice_servers: [
+    { urls: 'stun:stun.example.org:3478' },
+    { urls: 'turn:turn.example.org:3478', username: 'user', credential: 'secret' },
+]
+```
+
+Converse also discovers servers advertised by your XMPP server via [XEP-0215](https://xmpp.org/extensions/xep-0215.html). The servers configured here are used in addition to those, so leaving this empty is fine when your server already advertises STUN/TURN.
 
 ### caps_cache_size
 
@@ -519,6 +557,16 @@ When desktop notifications are turned on (see [show_desktop_notifications](#show
 
 Receiving constant notifications that a user's client is connecting and disconnecting is annoying, so this option allows you to ignore those JIDs.
 
+### confirm_external_links
+
+- Default: `true`
+
+When a link in a chat message leads to a web page outside of Converse, ask the user to confirm before following it. The confirmation shows the site and the full address the link points to, which can differ from what the message made it look like. This applies to a middle-click as well as a normal click.
+
+Links that Converse handles itself, such as `xmpp:` URIs and invitation links that open a chat or groupchat, and links to the page Converse runs on, are followed without asking. So are links that open another app rather than a web page, such as `mailto:` links.
+
+A confirmed link opens in a new tab. A shift-click opens it in a new window, but a Ctrl- or Cmd-click opens it in the foreground rather than in a background tab.
+
 ### connection_options
 
 - Default: `{}`
@@ -554,25 +602,10 @@ converse.initialize({
 });
 ```
 
-### credentials_url
-
-- Default: `null`
-- Type: URL
-
-This setting should be used in conjunction with [authentication](#authentication) set to `login`.
-
-It allows you to specify a URL which Converse will call when it needs to get the username and password (or authentication token) which Converse will use to automatically log the user in.
-
-If [auto_reconnect](#auto_reconnect) is also set to `true`, then Converse will automatically fetch new credentials from the `credentials_url` whenever the connection or session drops, and then attempt to reconnect and establish a new session.
-
-If the request to the `credentials_url` URL fails for whatever reason, Converse will continuously retry to fetch the credentials every 2 seconds.
-
-The server behind `credentials_url` should return a JSON encoded object:
-
-    {
-        "jid": "me@example.com/resource",
-        "password": "Ilikecats!"
-    }
+Logging in attaches to the worker's connection if it has one, and the session's
+data is kept where every tab can read it. Both are done by the
+`converse-shared-worker` plugin, so logging in fails if that plugin isn't loaded
+(for example when it's in `blacklisted_plugins`).
 
 ### csi_waiting_time
 
@@ -610,6 +643,8 @@ Use [XEP-0156](https://xmpp.org/extensions/xep-0156.html) to discover whether th
 
 Currently only the XML encoded host-meta resource is supported as shown in [Example 2 under section 3.3](https://xmpp.org/extensions/xep-0156.html#httpexamples).
 
+When this setting is enabled, endpoints discovered from host-meta (if any) will supersede endpoints specified via the [websocket_url](#websocket_url) and [bosh_service_url](#bosh_service_url) settings.
+
 ### domain_placeholder
 
 - Default: `e.g. conversejs.org`
@@ -635,6 +670,7 @@ If `true`, links to 3rd party media sites, such as Spotify will be turned into e
 <!-- -->
 
     {
+      "popular": ":star:",
       "smileys": ":grinning:",
       "people": ":thumbsup:",
       "activity": ":soccer:",
@@ -661,13 +697,16 @@ To enable the `custom` category, set it to one of the keys under the `custom` se
 
 You can also listen for the `loadEmojis` hook, that allows you to modify `emojis.json` at runtime.
 
-### emoji_categories_label
+<a id="emoji_categories_label"></a>
+
+### emoji_category_labels
 
 - Default:
 
 <!-- -->
 
     {
+      "popular": "Frequently used",
       "smileys": "Smileys and emotions",
       "people": "People",
       "activity": "Activities",
@@ -680,11 +719,11 @@ You can also listen for the `loadEmojis` hook, that allows you to modify `emojis
       "custom": "Stickers"
     }
 
-This setting lets you pass in the text value that goes into the <span class="title-ref">title</span> attribute for the emoji categories. These strings will be translated, but for your custom text to be translatable, you'll need to wrap it in <span class="title-ref">\_\_()</span>\` somewhere in your own code.
+This setting lets you set the labels of the emoji categories. They are shown as the category headings in the emoji picker and in the `title` attribute of the category tabs. These strings will be translated, but for your custom text to be translatable, you'll need to wrap it in `__()` somewhere in your own code.
 
 ### emoji_image_path
 
-- Default: `'https://twemoji.maxcdn.com/2/'`
+- Default: `'https://twemoji.maxcdn.com/v/12.1.6/'`
 
 When [use_system_emojis](#use_system_emojis) is set to `false`, then this is the URL from where image files for displaying emojis will be fetched.
 
@@ -827,7 +866,7 @@ If the given value is negative or `0`, this feature is disabled.
 
 - Default: `null`
 
-Any URL in a message that matches the regex in this setting will be considered an image and rendered, if [show_images_inline](#show_images_inline) is set to `true`. If the image cannot be rendered, a hyperlink will be rendered instead.
+Any URL in a message that matches the regex in this setting will be considered an image and rendered, if [render_media](#render_media) allows it. If the image cannot be rendered, a hyperlink will be rendered instead.
 
 For example, to render Imgur images inline, you can use the following regex: `/^https?:\/\/(?:www.)?(?:imgur\.com\/\w{7})\/?$/i`
 
@@ -835,13 +874,16 @@ For example, to render Imgur images inline, you can use the following regex: `/^
 
 The Jabber ID or "JID" of the current user. The JID uniquely identifies a user on the XMPP network. It looks like an email address, but it's used for instant messaging instead.
 
-This value may be provided together with a `password` instead of supplying a [credentials_url](#credentials_url) when setting `auto_login` to `true`.
+This value may be provided together with a `password` when setting `auto_login` to `true`.
 
 ### keepalive
 
 - Default: `true`
 
 Determines whether Converse will attempt to keep you logged in across page loads.
+
+In a browser, Converse then restores that session at start-up, even without
+[auto_login](#auto_login). Starting a new session at start-up still needs `auto_login`.
 
 ### locales
 
@@ -1080,11 +1122,21 @@ When set to `true`, then users will not be prompted to provide nicknames for cha
 
 So, for example, if <john@example.com> joins a chatroom, his nickname will automatically be "john". If now <john@differentdomain.com> tries to join the room, his nickname will be "john-2", and if <john@somethingelse.com> joins, then his nickname will be "john-3", and so forth.
 
+### muc_ping_interval
+
+- Default: `0`
+
+How many seconds a groupchat we're in may stay silent before Converse checks, with a self-ping ([XEP-0410](https://xmpp.org/extensions/xep-0410.html)), that the groupchat still has us. A server restart or a lost connection between servers can drop us from a groupchat without telling us. If the groupchat no longer has us, Converse joins it again. A join that the groupchat leaves unanswered for this long is also tried again.
+
+Set to `0` to turn this off. The Converse daemon sets it to `300`.
+
 ### muc_search_service
 
 - Default: `'api@search.jabber.network'`
 
-The JID of the service that should be used to search for MUCs for auto-complete purposes. If this value is set to an empty string, no service will be used and the auto-complete feature for adding MUCs will be disabled.
+The JID of a [XEP-0433 Extended Channel Search](https://xmpp.org/extensions/xep-0433.html) service, used to suggest groupchats while you type the name or address of one to join, and by `api.rooms.search`. Services that only speak the pre-standard protocol of search.jabber.network are supported as well.
+
+If this value is set to an empty string, no service will be used and groupchats won't be suggested.
 
 ### muc_send_probes
 
@@ -1228,7 +1280,7 @@ Desktop notifications will be shown for a time of `notification_delay` ms. Setti
 
 ### notification_icon
 
-- Default: `'logo/conversejs-filled.svg'`
+- Default: `${assets_path}/images/logo/conversejs-filled.svg`
 
 This option specifies which icon is shown in HTML5 notifications, as provided by the `src/converse-notification.js` plugin.
 
@@ -1288,9 +1340,11 @@ If you set this value to `0` or any negative value, il will disable this functio
 
 ### play_sounds
 
-- Default: `false`
+- Default: `true`
 
 Plays a notification sound when you receive a personal message or when your nickname is mentioned in a chatroom.
+
+It also plays a ring tone while an incoming audio call rings, and a ringback tone while the other side's phone rings for a call you made. These tones are generated by the browser, so they need no sound files.
 
 Inside the `./sounds` directory of the Converse repo you'll see MP3 and Ogg formatted sound files. We need both, because neither format is supported by all browsers.
 
@@ -1500,6 +1554,18 @@ This setting, together with the three allowed domain settings above, obsolete th
 
 :::
 
+### retry_initial_connection
+
+- Default: `false`
+
+Keep trying to connect when the XMPP server can't be reached at startup, for as long as it takes.
+
+By default, a connection that was never established is given up on after one retry, so that for example a mistyped address is reported to the user. Set this to `true` for a client that runs unattended. It only has an effect when [auto_reconnect](#auto_reconnect) is on.
+
+Errors that retrying can't fix still stop it: wrong credentials, a domain the server doesn't host (`host-unknown`), malformed XML from the server (`not-well-formed`), and a server that offers no supported authentication mechanism.
+
+A session that is resumed from the cache keeps retrying regardless of this setting (see [auto_reconnect](#auto_reconnect)).
+
 ### reuse_scram_keys
 
 - Default: `true`
@@ -1618,9 +1684,42 @@ Changing this during a session takes effect immediately for the queries Converse
 
 Note that this setting controls _outgoing_ timezone information only. To stop Converse from querying your contacts, use `show_entity_time`.
 
+### shareable_link_apps
+
+- Default: Conversations, Converse Desktop, Monal, Gajim and Dino
+
+The XMPP apps suggested to someone who opens a [shareable link](/docs/configuration/#shareable_link_url) while logged out, followed by a link to the full list on xmpp.org. Each entry has a `name`, the `url` to get it from and, optionally, the `platforms` it runs on: `'Android'`, `'iOS'`, `'Windows'`, `'macOS'` or `'Linux'`.
+
+```javascript
+converse.initialize({
+    shareable_link_apps: [
+        { name: 'Conversations', url: 'https://conversations.im/', platforms: ['Android'] },
+        { name: 'Gajim', url: 'https://gajim.org/', platforms: ['Windows', 'Linux'] },
+    ],
+});
+```
+
+Only the first app for the visitor's platform is suggested, so order the list by preference. When the platform can't be told, or no app is listed for it, all of them are.
+
+Set it to an empty list to suggest no apps.
+
+### shareable_link_url
+
+- Default: `'https://chat.conversejs.org/'`
+
+The page that shareable invitation links point at. An `xmpp:` address can't be clicked in an email, on social media or in most chat apps, so the profile, user details and groupchat details modals also show an https link, with a button to copy it and, where the browser supports the Web Share API, one to share it.
+
+The XMPP address goes in the link's fragment, as [xmpp.link](https://xmpp.link) does it, so the server hosting the page never sees it: `https://chat.conversejs.org/#romeo@montague.lit` for a contact, and `https://chat.conversejs.org/#coven@chat.shakespeare.lit?join` for a groupchat.
+
+Set this to your own Converse deployment to have the links point there. Converse opens a link to that page in-app, both when it's clicked in a message and when the page itself is opened with one, once the user has logged in. A groupchat link asks for confirmation before joining.
+
+Someone who opens a link while logged out sees the invitation above the login form, with a button that hands it to the XMPP app they already have and a short list of apps for those who'd rather install one (see [shareable_link_apps](/docs/configuration/#shareable_link_apps)). They can also log in, or create an account, and then land in the chat or groupchat the link was for.
+
+Set it to an empty string to turn shareable links off, for example when your users can't use other XMPP clients and an outside link would only confuse them.
+
 ### show_background
 
-- Default: `true`
+- Default: `false`
 
 Whether a background with the Converse logo should be shown.
 
@@ -1690,14 +1789,6 @@ Requires the <span class="title-ref">src/converse-notification.js</span> plugin.
 - Default: `true`
 
 Whether chat messages should also render the author's avatar.
-
-### show_images_inline
-
-- Default: `true`
-
-If set to `false`, images won't be rendered in chats, instead only their links will be shown.
-
-Users will however still have the ability to render individual images via the message actions dropdown. If you want to disallow users from doing so, set the `allowed_image_domains` option to an empty array `[]`.
 
 ### show_retraction_warning
 
@@ -1810,8 +1901,8 @@ If set to `a resource name`, Converse will synchronize only with a client that h
 
 ### theme
 
-- Default: `default`
-- Valid options: `default`, `cyberpunk`, `dracula`, `nord`
+- Default: `classic`
+- Valid options: `classic`, `cyberpunk`, `dracula`, `nordic`
 
 Lets you set a color theme for Converse.
 
@@ -1837,39 +1928,45 @@ See also [emoji_image_path](#emoji_image_path).
 
 ```javascript
 {
-    call: false,
+    call: true,
     clear: true,
     emoji: true,
     fileupload: true,
-    location: true,
+    location: false,
     spoiler: false,
+    voice_message: true, // With the converse-voice-messages plugin
 }
 ```
 
-Allows you to show or hide buttons on the chatboxes' toolbars.
+Allows you to show or hide the buttons on the chatboxes' toolbars, and the entries of the
+attachment menu that the toolbar's paperclip opens. The paperclip is only shown while the
+menu has at least one entry, so turning off every attachment key (`fileupload`, `location`
+and `voice_message`) removes it, for a text-only chat.
 
 - _call_:
-  Provides a button with a picture of a telephone on it. When the call button is pressed, it will emit an event that can be used by a third-party library to initiate a call.
-
-    ```javascript
-    converse.listen.on('callButtonClicked', function (data) {
-        console.log('Strophe connection is', data.connection);
-        console.log('Bare buddy JID is', data.model.get('jid'));
-        // ... Third-party library code ...
-    });
-    ```
+  Shows a telephone button in 1:1 chats that starts an audio call with the contact.
+  The button comes with the `converse-jingle-views` plugin, so without it there is none.
+  To add a call button of your own, for example for another calling service, use the
+  `getToolbarButtons` [hook](/docs/development/plugin-development/#hooks).
 
 - _emoji_:
   Enables rendering of emoji and provides a toolbar button for choosing them.
 
 - _fileupload_:
-  Shows the button (a paperclip) for sharing files via [XEP-0363](https://xmpp.org/extensions/xep-0363.html) HTTP File Upload. The button only appears if the server actually advertises HTTP Upload support; setting this to `false` hides it even when supported. For backwards compatibility an absent `fileupload` key is treated as `true`.
+  Lists the "Send a file" and "Send an image" entries in the attachment menu, for sharing files via [XEP-0363](https://xmpp.org/extensions/xep-0363.html) HTTP File Upload. The entries only appear if the server actually advertises HTTP Upload support; setting this to `false` hides them even when supported. For backwards compatibility an absent `fileupload` key is treated as `true`.
 
 - _location_:
-  Shows a button for sharing your geo-location.
+  Lists the "Share your location" entry in the attachment menu, for sharing your geo-location. Off by default.
 
 - _spoiler_:
-  Shows a button for showing[XEP-0382](https://xmpp.org/extensions/xep-0382.html) spoiler messages.
+  Shows a button for showing [XEP-0382](https://xmpp.org/extensions/xep-0382.html) spoiler messages.
+
+- _voice_message_:
+  Lists the "Record a voice message" entry in the attachment menu, for recording and sending a [voice message](/docs/voice-messages/).
+  The entry comes with the `converse-voice-messages` plugin, so without it there is none.
+
+To add an entry of your own to the attachment menu, use the `getAttachmentMenuItems`
+[hook](/docs/development/plugin-development/#attachment-menu).
 
 ### websocket_url
 
@@ -1884,6 +1981,8 @@ This option is used to specify a [websocket](https://developer.mozilla.org/en/do
 Websockets provide a more modern and effective two-way communication protocol between the browser and a server, effectively emulating TCP at the application layer and therefore overcoming many of the problems with existing long-polling techniques for bidirectional HTTP (such as [BOSH](https://en.wikipedia.org/wiki/BOSH)).
 
 Please refer to your XMPP server's documentation on how to enable websocket support.
+
+Note that this setting is superseded by any server-defined settings in host-meta when [discover_connection_methods](#discover_connection_methods) is enabled. If you want to avoid this, set [discover_connection_methods](#discover_connection_methods) to `false`.
 
 ### view_mode
 

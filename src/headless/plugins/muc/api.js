@@ -3,14 +3,22 @@
  */
 import _converse from '../../shared/_converse.js';
 import chatboxes from '../../plugins/chatboxes/api.js';
+import sizzle from '#sizzle';
 import log from '@converse/log';
 import promise_api from '../../shared/api/promise.js';
 import { CHATROOMS_TYPE } from '../../shared/constants.js';
 import { Strophe } from 'strophe.js';
 import { getJIDFromURI } from '../../utils/jid.js';
+import u from '../../utils/index.js';
 import { settings_api as settings } from '../../shared/settings/api.js';
 
 const { waitUntil } = promise_api;
+
+/** How many rooms to ask a MUC service for at a time, when it pages its list. */
+const DISCOVER_PAGE_SIZE = 100;
+
+/** An upper bound on the pages asked for, so that a misbehaving service can't keep a request going forever. */
+const DISCOVER_MAX_PAGES = 100;
 
 /**
  * The "rooms" namespace groups methods relevant to chatrooms
@@ -29,7 +37,7 @@ const rooms = {
      * @method api.rooms.create
      * @param {(string[]|string)} jids The JID or array of
      *     JIDs of the chatroom(s) to create
-     * @param {object} [attrs] attrs The room attributes
+     * @param {Record<string, any>} [attrs] attrs The room attributes
      * @returns {Promise<MUC[]|MUC>} Promise which resolves with the Model representing the chat.
      */
     create(jids, attrs = {}) {
@@ -66,6 +74,9 @@ const rooms = {
      *     For a list of configuration values that can be passed in, refer to these values
      *     in the [XEP-0045 MUC specification](https://xmpp.org/extensions/xep-0045.html#registrar-formtype-owner).
      *     The values should be named without the `muc#roomconfig_` prefix.
+     *     They're checked against the room's configuration form, as by {@link api.rooms.config.set}:
+     *     if the server lacks a setting, or doesn't take a value, nothing is set, and the
+     *     configuration form is shown instead.
      * @param {boolean} [attrs.minimized] A boolean, indicating whether the room should be opened minimized or not.
      * @param {boolean} [force=false] - By default, a minimized
      *   room won't be maximized (in `overlayed` view mode) and in
@@ -111,12 +122,14 @@ const rooms = {
             throw new TypeError(err_msg);
         } else if (typeof jids === 'string') {
             const room = /** @type {MUC} */ (await rooms.get(jids, attrs, true));
-            !attrs.hidden && room?.maybeShow(force);
+            if (!attrs.hidden) room?.maybeShow(force);
             return room;
         } else {
-            const rooms = await Promise.all(jids.map((jid) => rooms.get(jid, attrs, true)));
-            rooms.forEach((r) => !attrs.hidden && r.maybeShow(force));
-            return rooms;
+            const mucs = await Promise.all(
+                jids.map(async (jid) => /** @type {MUC} */ (await rooms.get(jid, attrs, true))),
+            );
+            if (!attrs.hidden) mucs.forEach((r) => r.maybeShow(force));
+            return mucs;
         }
     },
 
@@ -150,7 +163,8 @@ const rooms = {
             jid = getJIDFromURI(jid);
             let model = await chatboxes.get(jid);
             if (!model && create) {
-                model = await chatboxes.create(jid, attrs, _converse.exports.MUC);
+                // The registered class, as for a restored room, so that a plugin's subclass is used for both.
+                model = await chatboxes.create(jid, attrs, chatboxes.registry.get(CHATROOMS_TYPE));
             } else {
                 model = model && model.get('type') === CHATROOMS_TYPE ? model : null;
                 if (model && Object.keys(attrs).length) {
@@ -166,6 +180,66 @@ const rooms = {
             return _get(jids);
         }
         return Promise.all(jids.map((jid) => _get(jid)));
+    },
+
+    /**
+     * Lists the rooms that a MUC service hosts, by asking it for its items
+     * (XEP-0030). This only lists them: joining is a separate step.
+     *
+     * A service that pages its list (XEP-0059) is asked for each page in turn,
+     * so that the list is the whole of it, and not only the first page.
+     *
+     * @method api.rooms.discover
+     * @param {string} service - The JID of the MUC service, e.g. "conference.example.org"
+     * @param {Object} [options]
+     * @param {number} [options.timeout] - How long to wait for the service to answer
+     * @returns {Promise<{jid: string, name: string|null}[]>} The rooms, in the order the service gave them
+     *
+     * @example
+     * const rooms = await api.rooms.discover('conference.example.org');
+     */
+    async discover(service, options) {
+        const rooms = [];
+        let after;
+        for (let page = 0; page < DISCOVER_MAX_PAGES; page++) {
+            const rsm = { max: DISCOVER_PAGE_SIZE, after };
+            const stanza = await _converse.api.disco.items(service, null, { ...options, rsm });
+            const query = `query[xmlns="${Strophe.NS.DISCO_ITEMS}"]`;
+            const items = sizzle(`${query} > item`, stanza);
+            rooms.push(
+                ...items
+                    .filter((item) => !item.getAttribute('node'))
+                    .map((item) => ({ jid: item.getAttribute('jid'), name: item.getAttribute('name') || null })),
+            );
+
+            // A service that doesn't page its list answers without a <set>, with all of it.
+            // The <count> may be approximate, so the list ends with an empty page instead.
+            const last = sizzle(`${query} > set[xmlns="${Strophe.NS.RSM}"] > last`, stanza).pop()?.textContent;
+            if (!items.length || !last || last === after) return rooms;
+
+            after = last;
+        }
+        log.warn(`api.rooms.discover: stopped after ${DISCOVER_MAX_PAGES} pages of rooms from ${service}`);
+        return rooms;
+    },
+
+    /**
+     * Fetches the details of a groupchat, such as its description, number of
+     * occupants and features, by asking it for its disco#info (XEP-0045 §6.4).
+     * The groupchat doesn't need to be joined or open.
+     *
+     * @method api.rooms.info
+     * @param {string} jid - The JID of the groupchat
+     * @returns {Promise<import('./types').MUCRoomInfo>}
+     *
+     * @example
+     * const info = await api.rooms.info('balcony@conference.example.org');
+     * if (info.membersonly) { ... }
+     */
+    async info(jid) {
+        const stanza = await _converse.api.disco.info(jid, null);
+        // Through `u.muc`, since importing ./parsers.js here would be a circular import
+        return u.muc.parseRoomInfo(stanza);
     },
 };
 

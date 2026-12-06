@@ -8,6 +8,22 @@ import { CHAT_STATES, MARKER_TYPES } from './constants.js';
 const { u, stx, Stanza } = converse.env;
 
 /**
+ * Sends an XEP-0199 ping.
+ * @param {string} jid - Who to ping
+ * @param {number} timeout - How many milliseconds to wait for the answer
+ * @returns {Promise<Element|null>} The answer, which may be an error, or null if none came in time
+ */
+export function sendPing(jid, timeout) {
+    return api.sendIQ(
+        stx`<iq type="get" to="${jid}" id="${u.getUniqueId('ping')}" xmlns="jabber:client">
+                <ping xmlns="urn:xmpp:ping"/>
+            </iq>`,
+        timeout,
+        false,
+    );
+}
+
+/**
  * Reject an incoming message by replying with an error message of type "cancel".
  * @param {Element} stanza
  * @param {string} text
@@ -147,5 +163,5 @@ export function sendRetractionMessage(jid, message, retraction_id) {
             <store xmlns="${Strophe.NS.HINTS}"/>
             <fallback xmlns="${Strophe.NS.FALLBACK}" for="${Strophe.NS.RETRACT}" />
         </message>`;
-    return api.connection.get().send(stanza);
+    return api.send(stanza);
 }

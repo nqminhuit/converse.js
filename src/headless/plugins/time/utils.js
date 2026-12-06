@@ -42,9 +42,7 @@ async function mayShareTimeWith(from) {
     // api.time.get) and stop asking for the rest of the session.
     await api.waitUntil('rosterContactsFetched');
 
-    // 'from' and 'both' are the two states in which they receive our presence.
-    const contact = _converse.state.roster?.get(bare_jid);
-    return ['from', 'both'].includes(contact?.get('subscription'));
+    return !!_converse.state.roster?.get(bare_jid)?.seesOurPresence();
 }
 
 /**
@@ -70,7 +68,7 @@ async function respondToTimeRequest(iq) {
     const may_share = await mayShareTimeWith(from);
     // Deciding can mean waiting for the roster, by which time the session may
     // be gone.
-    if (!api.connection.connected()) return;
+    if (!api.connection.authenticated()) return;
 
     if (!may_share) {
         api.sendIQ(stx`

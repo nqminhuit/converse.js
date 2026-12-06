@@ -17,6 +17,15 @@ const { dayjs } = converse.env;
 const { NS } = Strophe;
 
 /**
+ * @param {Element} error - An `<error>` element
+ * @returns {string|undefined} Its defined condition, such as `item-not-found`
+ */
+export function getErrorCondition(error) {
+    return Array.from(error?.children ?? []).find((c) => c.namespaceURI === NS.STANZAS && c.nodeName !== 'text')
+        ?.nodeName;
+}
+
+/**
  * @param {Element|Error|null} stanza - The stanza to be parsed. As a convenience,
  * an Error element can be passed in as well, so that this function can be
  * called in a catch block without first checking if a stanza or Error
@@ -94,7 +103,7 @@ export async function parseErrorStanza(stanza) {
  * @param {Element} stanza - The message stanza
  * @param {Element} original_stanza - The encapsulating stanza which contains
  *      the message stanza.
- * @returns {Object}
+ * @returns {Record<string, any>}
  */
 export function getStanzaIDs(stanza, original_stanza) {
     // Generic stanza ids
@@ -122,6 +131,20 @@ export function getStanzaIDs(stanza, original_stanza) {
     }
 
     return attrs;
+}
+
+/**
+ * Returns the XEP-0359 stanza-ids in the passed in message attributes, as set
+ * by {@link getStanzaIDs}, keyed by the JID of the entity which assigned them.
+ * @param {Record<string, any>} attrs - Message attributes
+ * @returns {Record<string, string>}
+ */
+export function getStanzaIDsByJID(attrs) {
+    return Object.fromEntries(
+        Object.keys(attrs)
+            .filter((k) => k.startsWith('stanza_id '))
+            .map((k) => [k.replace(/^stanza_id /, ''), attrs[k]]),
+    );
 }
 
 /**
@@ -178,7 +201,7 @@ export function getDeprecatedRetractionAttributes(stanza, original_stanza) {
 export function getRetractionAttributes(stanza, original_stanza) {
     const retraction = sizzle(`> retract[xmlns="${Strophe.NS.RETRACT}"]`, stanza).pop();
     if (retraction) {
-        const delay = sizzle(`> delay[xmlns="${Strophe.NS.DELAY}"]`, original_stanza).pop();
+        const delay = sizzle(`delay[xmlns="${Strophe.NS.DELAY}"]`, original_stanza).pop();
         const time = delay ? dayjs(delay.getAttribute('stamp')).toISOString() : new Date().toISOString();
         return {
             editable: false,
@@ -308,7 +331,7 @@ export function getErrorAttributes(stanza) {
 /**
  * Given a message stanza, extract XEP-0461 reply attributes
  * @param {Element} stanza - The message stanza
- * @returns {Object} An object containing reply_to_id and reply_to if present
+ * @returns {Record<string, any>} An object containing reply_to_id and reply_to if present
  */
 export function getReplyAttributes(stanza) {
     const reply = sizzle(`reply[xmlns="${Strophe.NS.REPLY}"]`, stanza).pop();
@@ -417,7 +440,7 @@ export function getChatState(stanza) {
 
 /**
  * @param {Element} stanza
- * @param {Object} attrs
+ * @param {Record<string, any>} attrs
  */
 export function isValidReceiptRequest(stanza, attrs) {
     return (
@@ -540,18 +563,16 @@ function parseXFormField(field, readonly, stanza) {
 
     if (type === 'list-single' || type === 'list-multi') {
         const values = Array.from(field.querySelectorAll(':scope > value')).map((el) => el?.textContent);
-        const options = Array.from(field.querySelectorAll(':scope > option')).map(
-            (/** @type {HTMLElement} */ option) => {
-                const value = option.querySelector('value')?.textContent;
-                return {
-                    value,
-                    label: option.getAttribute('label'),
-                    selected: values.includes(value),
-                    required: !!field.querySelector('required'),
-                    ...result,
-                };
-            },
-        );
+        const options = Array.from(field.querySelectorAll(':scope > option')).map((option) => {
+            const value = option.querySelector('value')?.textContent;
+            return {
+                value,
+                label: option.getAttribute('label'),
+                selected: values.includes(value),
+                required: !!field.querySelector('required'),
+                ...result,
+            };
+        });
         return {
             type,
             options,

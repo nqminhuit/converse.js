@@ -1,21 +1,57 @@
-import debounce from 'lodash-es/debounce.js';
 import log from '@converse/log';
 import sizzle from '#sizzle';
 import _converse from '../_converse.js';
-import { ANONYMOUS, BOSH_WAIT, LOGOUT } from '../../shared/constants.js';
+import { ANONYMOUS, ANONYMOUS_RESET, BOSH_WAIT, LOGOUT } from '../../shared/constants.js';
 import { CONNECTION_STATUS } from '../constants.js';
 import { MemoryStorageBackend, Strophe } from 'strophe.js';
-import { clearSession, tearDown } from '../../utils/session.js';
-import { getOpenPromise } from '@converse/openpromise';
+import { clearSession, endSession, isResumable, tearDown } from '../../utils/session.js';
 import { setUserJID } from '../../utils/init.js';
-import { setLocalStorageItem } from '../../utils/environment.js';
+import { rememberSession } from '../../utils/remembered-session.js';
+
+const RETRY_BASE_DELAY = 3000;
+const RETRY_MAX_DELAY = 60000;
+
+/**
+ * Whether an authentication failure means that the server rejected the
+ * credentials, rather than that authenticating failed for now
+ * (`temporary-auth-failure`) or that binding a resource failed.
+ * @param {Element} [elem] - What Strophe reported the failure with.
+ * @returns {boolean}
+ */
+function isCredentialRejection(elem) {
+    // Strophe reports a failure without an element when it gives up on SCRAM
+    // itself, for example because the stored keys no longer match the
+    // server's, or the server's signature doesn't verify. Retrying won't help.
+    if (!elem) return true;
+
+    if (elem.namespaceURI !== Strophe.NS.SASL || elem.localName !== 'failure') return false;
+
+    return !Array.from(elem.children).some((c) => c.localName === 'temporary-auth-failure');
+}
 
 /**
  * The Connection class manages the connection to the XMPP server. It's
  * agnostic concerning the underlying protocol (i.e. websocket, long-polling
  * via BOSH or websocket inside a shared worker).
  */
-export class Connection extends Strophe.Connection {
+export class Connection extends /** @type {import('../types').StropheConnectionConstructor} */ (Strophe.Connection) {
+    // Set once this connection has been given up on. A later one replaces it.
+    #finished = false;
+    // How many retries have been scheduled since the connection last came up.
+    #retries = 0;
+    /** @type {ReturnType<typeof setTimeout>|null} */
+    #retry_timer = null;
+    // When the scheduled retry is due, in milliseconds since the epoch.
+    #retry_at = 0;
+    // How many logins are getting ready, before Strophe reports on them.
+    #preparing = 0;
+    // Set when an attempt fails, so that the next one uses the other transport.
+    #switch_transport = false;
+    // Whether the last authentication failure was the server rejecting the credentials.
+    #credentials_rejected = false;
+    // Set while an attempt that `retry()` started is underway.
+    #retrying = false;
+
     /**
      * @param {string} service - The BOSH or WebSocket service URL.
      * @param {import('strophe.js').ConnectionOptions} options
@@ -27,7 +63,138 @@ export class Connection extends Strophe.Connection {
         // When re-attaching to an existing session we don't need to again send out a presence stanza,
         // because it's as if "we never left" (see onConnectStatusChanged).
         this.send_initial_presence = true;
-        this.debouncedReconnect = debounce(this.reconnect, 3000);
+        // Whether this connection has ever been established.
+        this.has_connected = false;
+        // The bare JID of the session that was loaded from the cache before
+        // connecting, because it was remembered from an earlier start-up.
+        // It's cleared once that connection has dropped, since what was
+        // loaded has been taken over by then (see `isResumed`).
+        /** @type {string|null} */
+        this.resumed_jid = null;
+        // Whether this device remembers the session and can resume it from
+        // the cache, either because it was resumed or because it logged in
+        // on a trusted device. It's kept through dropped connections,
+        // retrying for as long as it's remembered.
+        this.remembered = false;
+        // Whether the source of the credentials can renew them if the server
+        // rejects them, so that logging in is tried again. Set on each attempt
+        // to connect (see the `beforeAttemptNonPreboundSession` hook).
+        this.renewable_credentials = false;
+    }
+
+    /**
+     * Reconnects straight away after losing a working connection. After a
+     * failed attempt it waits instead, because Strophe still has a disconnect
+     * pending which would tear down an attempt that's started straight away.
+     *
+     * @param {object} [options]
+     * @param {boolean} [options.explicit] - Whether this was asked for, rather
+     *  than being the response to a failed attempt. It then doesn't interrupt
+     *  an attempt that's underway, and doesn't wait out a long backoff.
+     */
+    requestReconnect({ explicit = false } = {}) {
+        if (explicit && this.#isReconnecting()) return;
+
+        const wait =
+            !!this.reconnecting ||
+            this.status === Strophe.Status.CONNFAIL ||
+            this.status === Strophe.Status.RECONNECTING;
+
+        this.setConnectionStatus(Strophe.Status.RECONNECTING, 'The connection has dropped, attempting to reconnect.');
+        if (!wait) return this.reconnect();
+        return this.#scheduleReconnect(explicit ? RETRY_BASE_DELAY : RETRY_MAX_DELAY);
+    }
+
+    /**
+     * Retries now, because whatever kept the connection from coming up has
+     * gone away, for example the network is back. The waits between retries
+     * start from the shortest again.
+     *
+     * A working connection is checked rather than replaced, since it may have
+     * died unnoticed. An attempt that's underway is started anew, since it
+     * most likely started while the network was down and may never finish,
+     * unless this started it.
+     * @returns {Promise<unknown>|void}
+     */
+    retry() {
+        // Nothing to retry before logging in, for example while the login
+        // form is shown, also for an account it knows: Strophe hasn't been
+        // asked to connect, since there was nothing to log in with.
+        if (!this.connect_callback) return;
+
+        this.#retries = 0;
+        const { CONNECTED, ATTACHED } = Strophe.Status;
+        if ((this.status === CONNECTED || this.status === ATTACHED) && this.authenticated) {
+            /**
+             * Triggered when a working connection should be checked, because
+             * it may have died unnoticed, for example while the network was
+             * down. The ping plugin pings the server, which reconnects if
+             * the ping times out.
+             * @event _converse#checkConnection
+             */
+            return _converse.api.trigger('checkConnection');
+        }
+        // Getting ready to log in, so it hasn't tried the network yet.
+        if (this.#preparing) return;
+
+        const attempting = this.status === Strophe.Status.CONNECTING || this.status === Strophe.Status.AUTHENTICATING;
+        if (attempting && this.#retrying) return;
+
+        // A retry that's already due this soon isn't put off.
+        const is_due = this.#retry_timer !== null && this.#retry_at - Date.now() <= RETRY_BASE_DELAY;
+        if (!attempting && is_due) return;
+
+        this.#cancelScheduledReconnect();
+        this.#retrying = true;
+        if (attempting) {
+            // An attempt that's underway hasn't failed, so there's no
+            // disconnect pending that would tear down one started straight
+            // away. It's dropped first, so that nothing of it carries over:
+            // its socket or BOSH requests, and its handlers, such as those of
+            // its SASL exchange. Strophe isn't asked to disconnect, since it
+            // would report that as a failed attempt.
+            this._proto._abortAllRequests();
+            this._proto._doDisconnect();
+            this.reset();
+            return this.reconnect();
+        }
+        return this.requestReconnect({ explicit: true });
+    }
+
+    /**
+     * Whether a reconnection attempt has started and hasn't succeeded or failed yet.
+     * @returns {boolean}
+     */
+    #isReconnecting() {
+        if (this.#preparing) return true;
+        if (!this.reconnecting) return false;
+        return this.status === Strophe.Status.CONNECTING || this.status === Strophe.Status.AUTHENTICATING;
+    }
+
+    /**
+     * Retries the connection after a delay, which doubles with each retry up
+     * to {@link RETRY_MAX_DELAY}. While a retry is scheduled, further calls do
+     * nothing, unless it's due later than `max_delay` from now, in which case
+     * it's brought forward.
+     * @param {number} [max_delay]
+     */
+    #scheduleReconnect(max_delay = RETRY_MAX_DELAY) {
+        const is_scheduled = this.#retry_timer !== null;
+        if (is_scheduled && this.#retry_at - Date.now() <= max_delay) return;
+
+        this.#cancelScheduledReconnect();
+        const delay = Math.min(RETRY_BASE_DELAY * 2 ** this.#retries, max_delay);
+        if (!is_scheduled) this.#retries += 1;
+        this.#retry_at = Date.now() + delay;
+        this.#retry_timer = setTimeout(() => {
+            this.#retry_timer = null;
+            this.reconnect();
+        }, delay);
+    }
+
+    #cancelScheduledReconnect() {
+        if (this.#retry_timer !== null) clearTimeout(this.#retry_timer);
+        this.#retry_timer = null;
     }
 
     /** @param {Element} body */
@@ -117,7 +284,9 @@ export class Connection extends Strophe.Connection {
 
         if (api.settings.get('discover_connection_methods')) {
             const domain = Strophe.getDomainFromJid(jid);
-            await this.discoverConnectionMethods(domain);
+            await this.whilePreparing(() => this.discoverConnectionMethods(domain));
+            // Logged out of while looking up how to connect.
+            if (this.#finished) return;
         }
         if (!api.settings.get('bosh_service_url') && !api.settings.get('websocket_url')) {
             // If we don't have a connection URL, we show an input for the user
@@ -174,22 +343,48 @@ export class Connection extends Strophe.Connection {
         }
     }
 
-    async reconnect() {
+    /**
+     * Runs what gets a login ready, before Strophe is asked to connect. Until
+     * it's done, `retry()` leaves the login alone.
+     * @template T
+     * @param {() => Promise<T>} prepare
+     * @returns {Promise<T>}
+     */
+    async whilePreparing(prepare) {
+        this.#preparing += 1;
+        try {
+            return await prepare();
+        } finally {
+            this.#preparing -= 1;
+        }
+    }
+
+    reconnect() {
+        return this.whilePreparing(() => this.#prepareAndLogIn());
+    }
+
+    async #prepareAndLogIn() {
         const { api } = _converse;
 
         log.debug('RECONNECTING: the connection has dropped, attempting to reconnect.');
         this.reconnecting = true;
+        // A rejection is about the attempt that failed, not this one.
+        this.#credentials_rejected = false;
+        if (this.has_connected) this.resumed_jid = null;
         await tearDown(_converse);
+        if (this.#finished) return;
 
         const conn_status = _converse.state.connfeedback.get('connection_status');
-        if (conn_status === Strophe.Status.CONNFAIL) {
-            this.switchTransport();
+        if (this.#switch_transport) {
+            this.#switch_transport = false;
+            await this.switchTransport();
         } else if (conn_status === Strophe.Status.AUTHFAIL && api.settings.get('authentication') === ANONYMOUS) {
             // When reconnecting anonymously, we need to connect with only
             // the domain, not the full JID that we had in our previous
             // (now failed) session.
             await setUserJID(api.settings.get('jid'));
         }
+        if (this.#finished) return;
 
         /**
          * Triggered when the connection has dropped, but Converse will attempt
@@ -199,7 +394,9 @@ export class Connection extends Strophe.Connection {
         api.trigger('will-reconnect');
 
         if (api.settings.get('authentication') === ANONYMOUS) {
-            await clearSession(_converse);
+            // The server gives out a new account, so the old one's session is reset.
+            await clearSession(_converse, ANONYMOUS_RESET);
+            if (this.#finished) return;
         }
         const jid = _converse.session.get('jid');
         return api.user.login(jid);
@@ -225,9 +422,9 @@ export class Connection extends Strophe.Connection {
         // Save the current JID in persistent storage so that we can attempt to
         // recreate the session from SCRAM keys
         if (_converse.state.config.get('trusted')) {
-            const bare_jid = _converse.session.get('bare_jid');
-            setLocalStorageItem('conversejs-session-jid', bare_jid);
+            await rememberSession(_converse.session.get('bare_jid'));
         }
+        this.remembered = isResumable(_converse);
 
         /**
          * Synchronous event triggered after we've sent an IQ to bind the
@@ -280,10 +477,17 @@ export class Connection extends Strophe.Connection {
      */
     setConnectionStatus(status, message) {
         this.status = status;
+        const { CONNECTING, AUTHENTICATING, RECONNECTING } = Strophe.Status;
+        if (status !== CONNECTING && status !== AUTHENTICATING && status !== RECONNECTING) {
+            // The attempt that `retry()` started has succeeded or failed.
+            this.#retrying = false;
+        }
         _converse.state.connfeedback.set({ connection_status: status, message });
     }
 
     async finishDisconnection() {
+        this.#finished = true;
+        this.#cancelScheduledReconnect();
         this.setConnectionStatus(Strophe.Status.DISCONNECTED, this.disconnection_reason);
         const { api } = _converse;
         // Properly tear down the session so that it's possible to manually connect again.
@@ -292,6 +496,15 @@ export class Connection extends Strophe.Connection {
         this.reset();
         tearDown(_converse);
         await clearSession(_converse);
+        // The server rejected the credentials of a remembered session, or
+        // there are none left to log in with, so it ends as if the user had
+        // logged out, and isn't resumed on the next start-up.
+        const ends = this.remembered && this.disconnection_cause === Strophe.Status.AUTHFAIL;
+        const reason = this.#credentials_rejected
+            ? _converse.__(
+                  'Your session has ended, because your saved login is no longer accepted. Please log in again.',
+              )
+            : this.disconnection_reason;
         api.connection.destroy();
 
         /**
@@ -301,6 +514,40 @@ export class Connection extends Strophe.Connection {
          * @example _converse.api.listen.on('disconnected', () => { ... });
          */
         api.trigger('disconnected');
+        if (ends) await endSession(_converse, { reason });
+    }
+
+    /**
+     * Whether to stop trying a connection that was never established, so that
+     * for example a wrong address is reported instead of being retried forever.
+     * One retry is still made after a failure, since it may use the other transport.
+     * @returns {boolean}
+     */
+    #shouldGiveUp() {
+        const { api } = _converse;
+        if (this.has_connected || this.remembered || api.settings.get('retry_initial_connection')) return false;
+
+        return this.status === Strophe.Status.CONNECTING || !!this.reconnecting;
+    }
+
+    /**
+     * Whether the reason for this disconnection is one that retrying can't fix.
+     * @returns {boolean}
+     */
+    #isUnrecoverable() {
+        const reason = this.disconnection_reason;
+        if (reason === 'remote-connection-failed') {
+            // A gateway reports this while its XMPP server is down, which
+            // `retry_initial_connection` and a remembered session wait out.
+            if (this.remembered) return false;
+            return this.has_connected || !_converse.api.settings.get('retry_initial_connection');
+        }
+        return (
+            this.disconnection_cause === LOGOUT ||
+            reason === Strophe.ErrorCondition.NO_AUTH_MECH ||
+            reason === 'host-unknown' ||
+            reason === 'not-well-formed'
+        );
     }
 
     /**
@@ -310,41 +557,42 @@ export class Connection extends Strophe.Connection {
      * @method onDisconnected
      */
     onDisconnected() {
+        // Strophe can report a failed attempt as disconnected more than once.
+        if (this.#finished) return;
+
+        // The attempt that `retry()` started, if any, has ended.
+        this.#retrying = false;
+
         const { api } = _converse;
         if (api.settings.get('auto_reconnect')) {
-            const reason = this.disconnection_reason;
             if (this.disconnection_cause === Strophe.Status.AUTHFAIL) {
-                if (api.settings.get('credentials_url') || api.settings.get('authentication') === ANONYMOUS) {
-                    // If `credentials_url` is set, we reconnect, because we might
-                    // be receiving expirable tokens from the credentials_url.
+                if (this.renewable_credentials || api.settings.get('authentication') === ANONYMOUS) {
+                    // If the credentials can be renewed, for example expirable
+                    // tokens from a plugin, we reconnect with new ones.
                     //
                     // If `authentication` is anonymous, we reconnect because we
                     // might have tried to attach with stale BOSH session tokens
                     // or with a cached JID and password
-                    return api.connection.reconnect();
+                    return this.requestReconnect();
+                } else if (this.remembered && !this.#credentials_rejected) {
+                    // A remembered session only ends when the server rejects its
+                    // credentials, not when authenticating fails for now
+                    // (`temporary-auth-failure`) or binding a resource fails.
+                    return this.requestReconnect();
                 } else {
                     return this.finishDisconnection();
                 }
-            } else if (this.status === Strophe.Status.CONNECTING) {
-                // Don't try to reconnect if we were never connected to begin
-                // with, otherwise an infinite loop can occur (e.g. when the
-                // BOSH service URL returns a 404).
+            } else if (this.#shouldGiveUp()) {
                 const { __ } = _converse;
                 this.setConnectionStatus(
                     Strophe.Status.CONNFAIL,
                     __('An error occurred while connecting to the chat server.'),
                 );
                 return this.finishDisconnection();
-            } else if (
-                this.disconnection_cause === LOGOUT ||
-                reason === Strophe.ErrorCondition.NO_AUTH_MECH ||
-                reason === 'host-unknown' ||
-                reason === 'remote-connection-failed' ||
-                reason === 'not-well-formed'
-            ) {
+            } else if (this.#isUnrecoverable()) {
                 return this.finishDisconnection();
             }
-            api.connection.reconnect();
+            this.requestReconnect();
         } else {
             return this.finishDisconnection();
         }
@@ -356,28 +604,31 @@ export class Connection extends Strophe.Connection {
      * connection.
      * @param {Number} status
      * @param {String} [condition]
+     * @param {Element} [elem] - The stanza that caused the change, for example a SASL `<failure>`.
      */
-    onConnectStatusChanged(status, condition) {
+    onConnectStatusChanged(status, condition, elem) {
+        // Tearing down a connection that has been given up on still reports
+        // on it, which would overwrite the reason it ended with.
+        if (this.#finished) return;
+
         const { __ } = _converse;
         log.debug(`Status changed to: ${CONNECTION_STATUS[status]}`);
         if (status === Strophe.Status.ATTACHFAIL) {
             this.setConnectionStatus(status);
-            this.worker_attach_promise?.resolve(false);
         } else if (status === Strophe.Status.CONNECTED || status === Strophe.Status.ATTACHED) {
-            if (this.worker_attach_promise?.isResolved && this.status === Strophe.Status.ATTACHED) {
-                // A different tab must have attached, so nothing to do for us here.
-                return;
-            }
             this.setConnectionStatus(status);
-            this.worker_attach_promise?.resolve(true);
-
             this.setDisconnectionCause();
             if (this.restored) {
                 // No need to send an initial presence stanza when
                 // we're restoring an existing session (e.g. via SMACKS resume).
                 this.send_initial_presence = false;
             }
-            if (this.reconnecting) {
+            // A retry of a connection that never came up is still its first connection.
+            const reconnected = this.reconnecting && this.has_connected;
+            this.has_connected = true;
+            this.#retries = 0;
+            this.#cancelScheduledReconnect();
+            if (reconnected) {
                 log.debug(status === Strophe.Status.CONNECTED ? 'Reconnected' : 'Reattached');
                 this.onConnected(true);
             } else {
@@ -396,6 +647,7 @@ export class Connection extends Strophe.Connection {
         } else if (status === Strophe.Status.AUTHENTICATING) {
             this.setConnectionStatus(status);
         } else if (status === Strophe.Status.AUTHFAIL) {
+            this.#credentials_rejected = isCredentialRejection(elem);
             if (!condition) {
                 condition = __('Your XMPP address and/or password is incorrect. Please try again.');
             }
@@ -416,6 +668,7 @@ export class Connection extends Strophe.Connection {
             }
             this.setConnectionStatus(status, feedback);
             this.setDisconnectionCause(status, condition);
+            this.#switch_transport = true;
         } else if (status === Strophe.Status.DISCONNECTING) {
             this.setConnectionStatus(status);
             this.setDisconnectionCause(status, condition);
@@ -434,18 +687,12 @@ export class Connection extends Strophe.Connection {
     }
 
     hasResumed() {
-        const { api } = _converse;
-        if (api.settings.get('connection_options')?.worker || this.isType('bosh')) {
-            return _converse.state.connfeedback.get('connection_status') === Strophe.Status.ATTACHED;
-        }
+        // Attaching takes over a session that is already running (a BOSH
+        // session or one held by a shared worker).
+        if (this.status === Strophe.Status.ATTACHED) return true;
+
         // Strophe knows whether its XEP-0198 engine resumed the session.
         return super.hasResumed();
-    }
-
-    restoreWorkerSession() {
-        this.attach(this.onConnectStatusChanged);
-        this.worker_attach_promise = getOpenPromise();
-        return this.worker_attach_promise;
     }
 }
 
@@ -486,9 +733,14 @@ export class MockConnection extends Connection {
                 '</stream:features>',
         ).firstElementChild;
 
-        // @ts-ignore
+        // @ts-expect-error Only the BOSH transport has _processRequest, but the mock stubs it out regardless
         this._proto._processRequest = () => {};
-        this._proto._disconnect = () => this._onDisconnectTimeout();
+        // Record the unavailable presence that a graceful disconnect sends,
+        // as a real transport would put it on the wire.
+        this._proto._disconnect = (pres) => {
+            if (pres) this.sent_stanzas.push(pres);
+            this._onDisconnectTimeout();
+        };
         this._proto._onDisconnectTimeout = () => {};
 
         // Drain the send queue synchronously into sent_stanzas: this
@@ -529,21 +781,21 @@ export class MockConnection extends Connection {
         return super._dataRecv(elem, raw);
     }
 
-    // @ts-ignore
+    /** @returns {InstanceType<typeof import('strophe.js').Strophe.SASLSHA256>} */
+    // @ts-expect-error Overrides the _sasl_mechanism property with a getter
     get _sasl_mechanism() {
         return new Strophe.SASLSHA256();
     }
 
     _processRequest() {
-        // eslint-disable-line class-methods-use-this
         // Don't attempt to send out stanzas
     }
 
-    sendIQ(iq, callback, errback) {
+    sendIQ(iq, callback, errback, timeout) {
         iq = iq.tree?.() ?? iq;
 
         this.IQ_stanzas.push(iq);
-        const id = super.sendIQ(iq, callback, errback);
+        const id = super.sendIQ(iq, callback, errback, timeout);
         this.IQ_ids.push(id);
         return id;
     }

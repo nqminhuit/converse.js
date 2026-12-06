@@ -339,6 +339,209 @@ hook, which lets you add, modify, or remove the action buttons on chat messages.
 The [Actions](https://github.com/conversejs/community-plugins/tree/master/packages/actions)
 community plugin uses this hook to add extra actions like `like` or `dislike` to messages.
 
+## Credential sources
+
+A plugin can log the user in without the login form, for example with a token that your
+website issues to a user who is logged into it. Converse asks for credentials through the
+`beforeAttemptNonPreboundSession` hook. Its payload holds the `credentials` passed to
+`api.user.login()`, if any. Supply yours if there are none yet:
+
+```javascript
+api.listen.on('beforeAttemptNonPreboundSession', async (context, payload) => {
+    if (payload.credentials) return payload;
+
+    try {
+        // Your endpoint, returning for example {"jid": "me@example.com", "password": "token"}
+        const response = await fetch('/xmpp-credentials');
+        if (!response.ok) return payload;
+
+        const { jid, password } = await response.json();
+        return { ...payload, credentials: { jid, password, renewable: true } };
+    } catch (e) {
+        return payload;
+    }
+});
+```
+
+This replaces the `credentials_url` setting, which was removed in Converse 15.
+
+If your source can't supply credentials, return the payload unchanged, and Converse
+carries on with its other sources. Retrying a request that failed is up to your
+plugin.
+
+Set `renewable` on the credentials if they can be replaced when the server rejects them, for
+example an expired token. Converse then logs in again, which asks your listener anew,
+rather than ending the session.
+
+Sources are asked in this order: credentials passed to `api.user.login()` (which include
+the `password` setting), then listeners registered by plugins, in the order the plugins
+were initialized. If none supplies credentials,
+Converse uses a password from an earlier attempt, then stored SCRAM keys. If it still has
+none, it asks the `fallbackLoginCredentials` hook, which has the same payload. That hook
+is for sources of last resort, such as the browser's credential store
+(the `converse-browser-credentials` plugin).
+
+When Converse starts on a device that remembers the session, it loads the session from
+the cache before connecting, but only if the account can log in again without the user
+(see [auto_reconnect](/docs/configuration/#auto_reconnect)). It asks through the
+`unattendedLogin` hook. The payload holds the remembered account's bare `jid`, whether
+the start-up `named` that account, and `can_log_in`, which is `true` if Converse already
+holds credentials for it. Set `can_log_in` if your source can log the account in without
+the user, optionally with the `credentials` to use. Set `veto` if the session must not be
+resumed, whoever else can log it in. Only ever set these flags, never clear them:
+
+```javascript
+api.listen.on('unattendedLogin', (context, payload) => {
+    return canLogInWithoutUser(payload.jid) ? { ...payload, can_log_in: true } : payload;
+});
+```
+
+If no source vouches for the account, Converse asks the `fallbackLoginCredentials` hook
+here too, with `unattended` set and the remembered account's bare `jid` in the payload. A
+listener may then only supply credentials for that account, and must not ask the user.
+
+If your website decides which account logs in, as in the example above, it may hand over
+another account than the remembered one. Unless the start-up `named` the account, set
+`veto` so that the other account's cache isn't shown in the meantime.
+
+Once a session has logged in, it stays with its account: credentials for another account
+end the session rather than switch it.
+
+## Composer panels
+
+A composer panel is anything shown directly above the message form of a one-to-one chat or
+groupchat, such as the reply preview. Add one through the `getComposerPanels` hook. Its
+handler receives the composer panels container and the list of panels so far, and returns
+the list:
+
+```javascript
+import { _converse, api } from '@converse/headless';
+import { html } from 'lit';
+
+api.listen.on('getComposerPanels', (container, panels) => {
+    panels.push({
+        name: 'my-panel',
+        order: 250,
+        template: html`<my-panel .model=${container.model}></my-panel>`,
+    });
+    return panels;
+});
+```
+
+The container sorts panels by `order`, smallest at the top. The built-in panels use these
+values, so leave gaps to fit between them:
+
+| Panel             | Order | Shown in                  |
+| ----------------- | ----- | ------------------------- |
+| Off-hours warning | 100   | One-to-one chats only     |
+| Voice recorder    | 200   | One-to-one and groupchats |
+| Reply preview     | 300   | One-to-one and groupchats |
+
+The voice recorder is only there when the [voice messages](/docs/voice-messages/) plugin is
+loaded.
+
+Panels with the same `order` keep the order their handlers ran in. A panel without a
+numeric `order` goes below the built-in ones.
+
+A handler must return the list. Each handler receives what the previous one returned, so
+one that throws, or forgets to return the list, breaks the chain: the container then logs
+an error and shows no panels at all.
+
+The container runs the hook once, when it initializes. A handler may leave its panel out
+of chats it never applies to, as the off-hours warning does in groupchats. Anything that
+changes while the chat is open, the panel decides for itself. The usual way is a custom
+element bound to the chat model, which renders nothing while it is inactive, so that it
+takes up no space.
+
+In a groupchat the container is rendered only when the user can post messages.
+
+### The panel frame
+
+Every panel should be drawn with the shared frame, which gives it the same background,
+border and padding as the built-in panels, and a close button in the top-right corner when
+it has a close action. The frame brings its own styles, so it looks the same wherever a
+plugin renders it. Get the frame from `_converse.exports.tplComposerPanel`:
+
+```javascript
+import { _converse } from '@converse/headless';
+import { html } from 'lit';
+
+const { tplComposerPanel } = _converse.exports;
+
+tplComposerPanel({
+    kind: 'context', // or 'warning', or 'tool'
+    content: html`<span>Replying to someone</span>`,
+    close: { label: 'Cancel reply', handler: (ev) => cancelReply() },
+});
+```
+
+The `kind` sets the colour of the left border: `context` for something about the draft,
+`warning` for something to notice, and `tool` for a control, which takes the chat's colour
+(or the groupchat's). The `close` action is run by the close button, and also by Escape
+when focus is inside the panel. After a close from the keyboard, focus returns to the
+message field; a click or tap leaves it where it is. The `label` is
+the close button's accessible name, so make it say what closing does.
+
+## Attachment menu
+
+The paperclip in a chat's toolbar is the attachment button. It opens the attachment menu,
+which lists everything the user can attach in that chat: a file, an image, their location
+and, when the [voice messages](/docs/voice-messages/) plugin is loaded, a voice message.
+Add an entry through the `getAttachmentMenuItems` hook. Its handler receives the menu
+element, which exposes the chat `model`, and the list of items so far, and returns the list:
+
+```javascript
+import { api } from '@converse/headless';
+import { __ } from 'i18n';
+
+api.listen.on('getAttachmentMenuItems', (menu, items) => {
+    items.push({
+        name: 'contact',
+        order: 500,
+        icon: 'fa-user',
+        label: __('Share a contact'),
+        handler: () => shareContact(menu.model),
+    });
+    return items;
+});
+```
+
+Each item has:
+
+- `name`: a stable identifier, such as `contact`.
+- `order`: a number. The menu sorts items smallest first. An item without a numeric order
+  goes last.
+- `icon`: the icon class to draw, such as `fa-user`.
+- `label`: the translated text shown next to the icon.
+- `handler`: called when the item is picked. The menu closes before it runs.
+
+The built-in items use these values, so leave gaps to fit between them:
+
+| Item          | Order | Listed when                                                   |
+| ------------- | ----- | ------------------------------------------------------------- |
+| File          | 100   | The server offers HTTP File Upload                            |
+| Image         | 200   | The server offers HTTP File Upload                            |
+| Location      | 300   | The `location` key of `visible_toolbar_buttons` is on         |
+| Voice message | 400   | The voice messages plugin is loaded and the browser can record |
+
+The menu draws a plugin's item like the built-in ones, in one-to-one chats, groupchats and
+the occupant sidebar's private message composer alike. A handler may leave its item out of
+chats where it makes no sense, and it may `await` a disco query, so that an item is only
+listed once the server feature it needs is confirmed. The menu runs the hook once, when it
+initializes, and there is no paperclip at all while it has no items.
+
+A handler must return the list. Each handler receives what the previous one returned, so
+one that throws, or forgets to return the list, breaks the chain: the menu then logs an
+error and shows nothing.
+
+To send files, call the menu's `pickFiles` method from your handler. It opens the browser's
+file picker and sends what the user chooses through the chat's own file-sending path, so
+OMEMO encryption, size limits and the upload progress message all apply. Pass `accept` to
+limit the picker, for example `menu.pickFiles({ accept: 'video/*' })`.
+
+Buttons that are not attachments, such as the call button and the OMEMO lock, are still
+added to the toolbar through the `getToolbarButtons` hook.
+
 ## Overriding templates
 
 Converse uses [Lit](https://lit.dev/) templates, which are imported as separate files.

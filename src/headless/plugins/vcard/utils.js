@@ -4,7 +4,6 @@
  * @typedef {import('../../plugins/status/profile').default} Profile
  * @typedef {import('../../plugins/vcard/vcards').default} VCards
  * @typedef {import('../../plugins/vcard/vcard').default} VCard
- * @typedef {import('../../shared/model-with-contact.js').default} ModelWithContact
  * @typedef {import('../muc/occupant.js').default} MUCOccupant
  * @typedef {import('@converse/skeletor').Model} Model
  */
@@ -12,7 +11,7 @@ import _converse from '../../shared/_converse.js';
 import api from '../../shared/api/index.js';
 import converse from '../../shared/api/public.js';
 import log from '@converse/log';
-import { shouldClearCache } from '../../utils/session.js';
+import { isResumed, shouldClearCache } from '../../utils/session.js';
 import { isElement } from '../../utils/html.js';
 import { parseErrorStanza } from '../../shared/parsers.js';
 import { parseVCardResultStanza } from './parsers.js';
@@ -85,6 +84,8 @@ export async function getVCardForModel(model, lazy_load = false) {
             return null;
         }
         const { vcards } = _converse.state;
+        // The session may have been cleared while we were waiting above.
+        if (!vcards) return null;
         vcard = vcards.get(jid) || vcards.create({ jid }, { lazy_load });
     }
 
@@ -111,7 +112,7 @@ export async function getVCardForOccupant(occupant, lazy_load = true) {
     } else {
         const jid = occupant.get('jid') || occupant.get('from');
         if (jid) {
-            return vcards.get(jid) || vcards.create({ jid }, { lazy_load });
+            return vcards?.get(jid) || vcards?.create({ jid }, { lazy_load }) || null;
         } else {
             log.debug(`Could not get VCard for occupant because no JID found!`);
             return null;
@@ -137,11 +138,48 @@ async function getVCardForMUCMessage(message, lazy_load = true) {
     } else {
         const jid = message.occupant?.get('jid') || message.get('from');
         if (jid) {
-            return vcards.get(jid) || vcards.create({ jid }, { lazy_load });
+            return vcards?.get(jid) || vcards?.create({ jid }, { lazy_load }) || null;
         } else {
             log.warn(`Could not get VCard for message because no JID found! msgid: ${message.get('msgid')}`);
             return null;
         }
+    }
+}
+
+export function initVCards() {
+    const vcards = new _converse.exports.VCards();
+    _converse.state.vcards = vcards;
+    Object.assign(_converse, { vcards }); // XXX DEPRECATED
+}
+
+/**
+ * Fetches the vCards that couldn't be fetched for want of a connection.
+ */
+export function refreshVCards() {
+    _converse.state.vcards?.filter((v) => v.awaits_connection).forEach((v) => v.refresh());
+}
+
+/**
+ * A resumed session loaded its vCards from the cache before connecting, so
+ * they're kept. Otherwise they're loaded now.
+ */
+export function onConnected() {
+    if (isResumed(_converse) && _converse.state.vcards) {
+        refreshVCards();
+    } else {
+        initVCards();
+    }
+}
+
+/**
+ * The vCards are kept through a dropped connection, unless the session was
+ * reset, as on an anonymous reconnection. Then they're loaded anew.
+ */
+export function onReconnected() {
+    if (_converse.state.vcards) {
+        refreshVCards();
+    } else {
+        initVCards();
     }
 }
 
@@ -171,6 +209,7 @@ const nick_fetched = new Set();
  */
 function maybeFetchPublishedNick(jid) {
     if (!api.pubsub?.items) return;
+
     const bare = Strophe.getBareJidFromJid(jid);
     const is_target = bare === _converse.session.get('bare_jid') || !!_converse.state.roster?.get(bare);
     if (!is_target || nick_fetched.has(bare)) return;
@@ -181,7 +220,7 @@ function maybeFetchPublishedNick(jid) {
         .then(({ items }) => {
             const item = items?.[0];
             const nick = item ? sizzle(`nick[xmlns="${Strophe.NS.NICK}"]`, item).pop()?.textContent?.trim() : undefined;
-            if (nick) setNickForJID(bare, nick);
+            if (nick) setPEPNick(bare, nick);
         })
         .catch(() => {
             // Node absent, access denied, or unsupported: nothing to apply.
@@ -200,7 +239,7 @@ export async function fetchVCard(jid) {
         iq = await api.sendIQ(createStanza('get', to));
     } catch (error) {
         const parsed_error = isElement(error) ? await parseErrorStanza(error) : error;
-        const error_msg = parsed_error?.message;
+        const error_msg = /** @type {Error} */ (parsed_error)?.message;
         return {
             jid,
             stanza: isElement(error) ? error : null, // TODO: remove?
@@ -212,18 +251,16 @@ export async function fetchVCard(jid) {
 }
 
 /**
- * Apply an XEP-0172 nickname to a JID's VCard model, storing it under
- * `pep_nickname` (never `nickname`, which vcard-temp owns and would clobber on
- * refetch). The VCard is created if we don't have one yet. An empty/undefined
- * nick clears the value, so the display name falls back to the vCard name and
- * then the JID.
+ * Apply XEP-0172 nickname to a JID's VCard model, storing it under
+ * `pep_nickname` (not `nickname`, which vcard-temp owns).
  * @param {string} jid - The bare JID asserting the nickname.
  * @param {string} [nick]
  */
-function setNickForJID(jid, nick) {
+function setPEPNick(jid, nick) {
     const { vcards } = _converse.state;
+    if (!vcards) return;
+
     const vcard = vcards.get(jid) || vcards.create({ jid }, { lazy_load: true });
-    // Idempotent: saving an unchanged value fires no `change`.
     vcard?.save({ pep_nickname: nick || undefined });
 }
 
@@ -232,6 +269,9 @@ function setNickForJID(jid, nick) {
  */
 async function handleVCardUpdatePresence(pres) {
     await api.waitUntil('VCardsInitialized');
+    const { vcards } = _converse.state;
+    // The session may have been cleared while we were waiting above.
+    if (!vcards) return;
 
     // MUC occupant updates are handled in onOccupantAvatarChanged
     const is_muc = sizzle(`x[xmlns="http://jabber.org/protocol/muc#user"]`, pres).length > 0;
@@ -243,7 +283,7 @@ async function handleVCardUpdatePresence(pres) {
     const photo = sizzle(`x[xmlns="${Strophe.NS.VCARD_UPDATE}"] photo`, pres).pop();
     if (photo) {
         const avatar_hash = photo.textContent;
-        const vcard = await _converse.state.vcards.get(from_jid);
+        const vcard = vcards.get(from_jid);
         if (vcard?.get('image_hash') !== avatar_hash) {
             api.vcard.update(from_jid, true).catch((e) => log.error(e));
         }
@@ -251,9 +291,7 @@ async function handleVCardUpdatePresence(pres) {
 
     // XEP-0172: apply a nickname hint carried directly in the presence.
     const nick_el = sizzle(`nick[xmlns="${Strophe.NS.NICK}"]`, pres).pop();
-    if (nick_el) {
-        setNickForJID(from_jid, nick_el.textContent?.trim());
-    }
+    if (nick_el) setPEPNick(from_jid, nick_el.textContent?.trim());
 }
 
 let presence_ref;
@@ -301,7 +339,7 @@ async function handleNickUpdate(message) {
     await api.waitUntil('VCardsInitialized');
 
     const nick = sizzle(`item nick[xmlns="${Strophe.NS.NICK}"]`, items).pop()?.textContent?.trim();
-    setNickForJID(from_jid, nick);
+    setPEPNick(from_jid, nick);
 }
 
 let nick_ref;

@@ -5,9 +5,28 @@ import log from '@converse/log';
 import { MUC_ROLE_WEIGHTS } from './constants.js';
 import { safeSave } from '../../utils/init.js';
 import { CHATROOMS_TYPE } from '../../shared/constants.js';
-import { addUnloadListener, getRouteHash, isAppHidden } from '../../utils/environment.js';
+import { addUnloadListener, isAppHidden } from '../../utils/environment.js';
+import { TimeoutError } from '../../shared/errors.js';
+import { parseErrorStanza } from '../../shared/parsers.js';
 
 const { Strophe, sizzle, u } = converse.env;
+
+/**
+ * Sends an IQ to a groupchat, or its service, and throws what it was turned
+ * down with as an error: a {@link StanzaError}, a {@link TimeoutError} if
+ * nothing answered, or the error {@link api.sendIQ} threw, such as one for
+ * being offline.
+ * @param {import('strophe.js').Builder} iq
+ * @returns {Promise<Element>} The result
+ */
+export async function sendRoomIQ(iq) {
+    try {
+        return await api.sendIQ(iq);
+    } catch (e) {
+        const error = await parseErrorStanza(/** @type {Element|Error|null} */ (e));
+        throw error ?? new TimeoutError(`${iq.tree().getAttribute('to')} didn't answer`);
+    }
+}
 
 /**
  * @returns {Promise<string|undefined>}
@@ -51,7 +70,7 @@ export function shouldCreateGroupchatMessage(attrs) {
  *
  * @param {import('../../shared/types').ChatBoxOrMUC} _
  * @param {object[]} queries
- * @param {object} attrs
+ * @param {Record<string, any>} attrs
  * @returns {object[]}
  */
 export function getMUCDuplicateMessageQueries(_, queries, attrs) {
@@ -99,37 +118,43 @@ export function disconnectChatRooms() {
         .forEach((m) => m.session.save({ 'connection_status': converse.ROOMSTATUS.DISCONNECTED }));
 }
 
+let keep_entered_timer;
+
+/**
+ * Checks every so often that we're still in the MUCs we've entered, if
+ * `muc_ping_interval` is set.
+ */
+export function startKeepingEntered() {
+    stopKeepingEntered();
+    const interval = api.settings.get('muc_ping_interval');
+    if (!(interval > 0)) return;
+
+    // Caught, as an unhandled rejection would end a Node.js process.
+    keep_entered_timer = setInterval(
+        () => keepRoomsEntered().catch((e) => log.error(e)),
+        Math.min(interval, 60) * 1000,
+    );
+    // Mustn't keep Node.js running.
+    keep_entered_timer.unref?.();
+}
+
+export function stopKeepingEntered() {
+    clearInterval(keep_entered_timer);
+}
+
+async function keepRoomsEntered() {
+    if (!api.connection.authenticated()) return;
+
+    const silence = api.settings.get('muc_ping_interval') * 1000;
+    const rooms = /** @type {import('./muc.js').default[]} */ (await api.rooms.get());
+    rooms.filter((room) => room.session).forEach((room) => room.keepEntered(silence).catch((e) => log.error(e)));
+}
+
 export async function onWindowStateChanged() {
-    if (!isAppHidden() && api.connection.connected()) {
+    if (!isAppHidden() && api.connection.authenticated()) {
         const rooms = await api.rooms.get();
         rooms.forEach((room) => room.rejoinIfNecessary());
     }
-}
-
-/**
- * @param {Event} [event]
- */
-export async function routeToRoom(event) {
-    // In fullscreen with URL routing on, the Chat app's own router owns the
-    // `#converse/room...` space (it also accepts this legacy `?jid=` form and
-    // canonicalizes it), so bow out to avoid double-opening.
-    if (api.settings.get('enable_url_routing') && api.settings.get('view_mode') === 'fullscreen') {
-        return;
-    }
-    const hash = getRouteHash();
-    if (!hash.startsWith('#converse/room?jid=')) {
-        return;
-    }
-    event?.preventDefault();
-    const jid = hash.split('=').pop();
-    if (!u.isValidMUCJID(jid)) {
-        return log.warn(`invalid jid "${jid}" provided in url fragment`);
-    }
-    await api.waitUntil('roomsAutoJoined');
-    if (api.settings.get('allow_bookmarks')) {
-        await api.waitUntil('bookmarksInitialized');
-    }
-    api.rooms.open(jid, {}, true);
 }
 
 /**
@@ -137,7 +162,7 @@ export async function routeToRoom(event) {
  * are correct, for example that the "type" is set to
  * "chatroom".
  * @param {string} jid
- * @param {Object} settings
+ * @param {Record<string, any>} settings
  */
 export async function openChatRoom(jid, settings) {
     settings.type = CHATROOMS_TYPE;
@@ -265,7 +290,30 @@ export function onAddClientFeatures() {
 export function onBeforeTearDown() {
     _converse.state.chatboxes
         .where({ 'type': CHATROOMS_TYPE })
-        .forEach((muc) => safeSave(muc.session, { 'connection_status': converse.ROOMSTATUS.DISCONNECTED }));
+        // A MUC loaded while there was no connection is still waiting to be entered.
+        .filter((muc) => muc.session?.get('connection_status') !== converse.ROOMSTATUS.OFFLINE)
+        .forEach((muc) =>
+            safeSave(muc.session, {
+                connection_status: converse.ROOMSTATUS.DISCONNECTED,
+                // So that a resumed stream finds us still in it, also after a
+                // reconnection that took more than one attempt.
+                was_entered:
+                    muc.session.get('connection_status') === converse.ROOMSTATUS.ENTERED ||
+                    (muc.session.get('connection_status') === converse.ROOMSTATUS.DISCONNECTED &&
+                        !!muc.session.get('was_entered')),
+            }),
+        );
+}
+
+/**
+ * Enters the MUCs that were loaded while there was no connection yet, for
+ * example from the cache of a resumed session, including those still being
+ * initialized.
+ */
+export function enterOfflineRooms() {
+    _converse.state.chatboxes
+        .where({ 'type': CHATROOMS_TYPE })
+        .forEach((muc) => muc.enterIfOffline().catch(/** @param {Error} e */ (e) => log.error(e)));
 }
 
 /**

@@ -9,7 +9,7 @@ export default merge(common, {
         minimize: false,
     },
     entry: {
-        'converse-no-dependencies': path.resolve(__dirname, '../src/index.js'),
+        'converse-no-dependencies': path.resolve(__dirname, '../src/web/index.js'),
     },
     plugins: [
         new rspack.CssExtractRspackPlugin({ filename: 'tmp.css' }),
@@ -21,7 +21,13 @@ export default merge(common, {
         rules: [
             {
                 test: /\.js$/,
+                // `/src/` also matches dependencies under `node_modules/*/src/`.
+                // Keep downleveling those: xgettext stops extracting strings at
+                // syntax it doesn't understand. mediabunny is excluded because
+                // swc miscompiles its labeled loops to ES5, and it holds no
+                // translatable strings.
                 include: /src/,
+                exclude: /mediabunny/,
                 use: {
                     loader: 'builtin:swc-loader',
                     options: {
@@ -47,7 +53,8 @@ export default merge(common, {
                         options: {
                             api: 'modern-compiler',
                             sassOptions: {
-                                silenceDeprecations: ['color-functions', 'global-builtin', 'import', 'mixed-decls'],
+                                quietDeps: true,
+                                silenceDeprecations: ['color-functions', 'global-builtin', 'import'],
                                 includePaths: [path.resolve(__dirname, '../node_modules/')],
                             },
                         },

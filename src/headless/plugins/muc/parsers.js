@@ -70,7 +70,7 @@ export function getMEPActivities(stanza) {
  * Note, this function doesn't check whether this is actually a MAM archived stanza.
  *
  * @param {Element} stanza - The message stanza
- * @returns {Object}
+ * @returns {string|undefined}
  */
 function getJIDFromMUCUserData(stanza) {
     const item = sizzle(`message > x[xmlns="${Strophe.NS.MUC_USER}"] item`, stanza).pop();
@@ -80,7 +80,7 @@ function getJIDFromMUCUserData(stanza) {
 /**
  * @param {Element} stanza - The message stanza
  *  message stanza, if it was contained, otherwise it's the message stanza itself.
- * @returns {Object}
+ * @returns {Record<string, any>}
  */
 function getDeprecatedModerationAttributes(stanza) {
     const fastening = sizzle(`apply-to[xmlns="${Strophe.NS.FASTEN}"]`, stanza).pop();
@@ -120,7 +120,7 @@ function getDeprecatedModerationAttributes(stanza) {
 /**
  * @param {Element} stanza - The message stanza
  *  message stanza, if it was contained, otherwise it's the message stanza itself.
- * @returns {Object}
+ * @returns {Record<string, any>}
  */
 function getModerationAttributes(stanza) {
     const retract = sizzle(`> retract[xmlns="${Strophe.NS.RETRACT}"]`, stanza).pop();
@@ -186,6 +186,35 @@ function getStatusCodes(stanza, type) {
 function getOccupantID(stanza, chatbox) {
     if (chatbox.features.get(Strophe.NS.OCCUPANTID)) {
         return sizzle(`occupant-id[xmlns="${Strophe.NS.OCCUPANTID}"]`, stanza).pop()?.getAttribute('id');
+    }
+}
+
+/**
+ * Returns the sender's real JID, if the server stated it: in the MUC archive
+ * or history, via the occupant with the message's occupant-id or, for a live
+ * message, via the presence of the occupant who currently has its nick, if
+ * presences carry real JIDs (in a non-anonymous room, or for moderators).
+ * @param {Element} stanza
+ * @param {MUCMessageAttributes} attrs
+ * @param {MUC} chatbox
+ * @returns {string|undefined}
+ */
+function getRealJID(stanza, attrs, chatbox) {
+    // The nick of an old message, from the archive or from the room's
+    // history, might since have been taken by someone else.
+    const is_old = attrs.is_archived || attrs.is_delayed;
+    if (is_old) {
+        const jid = getJIDFromMUCUserData(stanza);
+        if (jid) return jid;
+    }
+    if (attrs.occupant_id) {
+        return chatbox.occupants.get(attrs.occupant_id)?.get('jid');
+    }
+    if (is_old) return;
+
+    const sees_real_jids = chatbox.features.get('nonanonymous') || chatbox.getOwnOccupant()?.isModerator();
+    if (sees_real_jids) {
+        return chatbox.occupants.findWhere({ nick: attrs.nick, presence: 'online' })?.get('jid');
     }
 }
 
@@ -296,8 +325,7 @@ export async function parseMUCMessage(original_stanza, chatbox) {
         )
     );
 
-    attrs.from_real_jid =
-        (attrs.is_archived && getJIDFromMUCUserData(stanza)) || chatbox.occupants.findOccupant(attrs)?.get('jid');
+    attrs.from_real_jid = getRealJID(stanza, attrs, chatbox);
 
     attrs = Object.assign(
         {
@@ -379,6 +407,46 @@ export function parseMemberListIQ(iq) {
 }
 
 /**
+ * Parse the groupchat info returned in a disco#info IQ result.
+ * All MUC features are listed at https://xmpp.org/registrar/disco-features.html
+ * @param {Element} stanza - The IQ stanza containing the groupchat info.
+ * @returns {import('./types').MUCRoomInfo}
+ */
+export function parseRoomInfo(stanza) {
+    const hasFeature = (/** @type {string} */ v) => sizzle(`feature[var="${v}"]`, stanza).length > 0;
+    return {
+        jid: stanza.getAttribute('from'),
+        desc: sizzle('field[var="muc#roominfo_description"] value', stanza).shift()?.textContent,
+        occ: sizzle('field[var="muc#roominfo_occupants"] value', stanza).shift()?.textContent,
+        hidden: hasFeature('muc_hidden'),
+        membersonly: hasFeature('muc_membersonly'),
+        moderated: hasFeature('muc_moderated'),
+        nonanonymous: hasFeature('muc_nonanonymous'),
+        open: hasFeature('muc_open'),
+        passwordprotected: hasFeature('muc_passwordprotected'),
+        persistent: hasFeature('muc_persistent'),
+        publicroom: hasFeature('muc_publicroom'),
+        semianonymous: hasFeature('muc_semianonymous'),
+        temporary: hasFeature('muc_temporary'),
+        unmoderated: hasFeature('muc_unmoderated'),
+    };
+}
+
+/**
+ * @param {Element} stanza - A presence that may tell us the MUC was destroyed
+ * @returns {import('./types').MUCDestroyed|undefined}
+ */
+function parseDestroy(stanza) {
+    const destroy = sizzle(`presence > x[xmlns="${Strophe.NS.MUC_USER}"] > destroy`, stanza).pop();
+    if (!destroy) return;
+
+    return {
+        moved_jid: destroy.getAttribute('jid') ?? undefined,
+        reason: destroy.querySelector('reason')?.textContent ?? undefined,
+    };
+}
+
+/**
  * @param {Element} stanza - The presence stanza
  * @param {string} nick
  * @returns {import('./types').MUCPresenceItemAttributes}
@@ -441,6 +509,7 @@ export async function parseMUCPresence(stanza, chatbox) {
         ),
         ...getStatusCodes(stanza, 'presence'),
         ...parsePresenceUserItem(stanza, nick),
+        destroyed: parseDestroy(stanza),
     });
 
     /**
